@@ -19,8 +19,11 @@ test("登录后进入总览，能看到作业数与告警入口", async ({ page 
   await expect(page).toHaveURL(/^(?!.*\/login).*$/, { timeout: 20_000 });
   await expect(page.locator("text=运行总览").first()).toBeVisible();
 
-  // 作业总数（KPI 或侧边栏），"需要关注"是可选的
-  await expect(page.locator("text=/\\d+ 个作业/").first()).toBeVisible({ timeout: 20_000 });
+  // 作业总数：**只有连了集群才有**。CI 用 E2E_NO_CLUSTER=1 起平台（无集群、0 作业），
+  // 以前这条断言会把"没有集群"判成"UI 坏了"，整条流水线红。
+  if (process.env.E2E_NO_CLUSTER !== "1") {
+    await expect(page.locator("text=/\\d+ 个作业/").first()).toBeVisible({ timeout: 20_000 });
+  }
 });
 
 test("侧边栏能进作业管理并列出作业", async ({ page }) => {
@@ -31,8 +34,10 @@ test("侧边栏能进作业管理并列出作业", async ({ page }) => {
 
   await page.goto("/jobs");
   await expect(page.locator("text=作业管理").first()).toBeVisible();
-  // 至少有一行作业（表格首列是作业名链接）
-  await expect(page.locator('table tbody tr, a[href^="/jobs/"]').first()).toBeVisible({
-    timeout: 20_000,
-  });
+  // 至少有一行作业（无集群时跳过：0 行是正确状态，不是故障）
+  if (process.env.E2E_NO_CLUSTER !== "1") {
+    await expect(page.locator('table tbody tr, a[href^="/jobs/"]').first()).toBeVisible({
+      timeout: 20_000,
+    });
+  }
 });

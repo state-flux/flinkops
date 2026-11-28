@@ -88,6 +88,24 @@ function check(name, cond, detail) {
 async function main() {
   console.log(`\nFlinkOps HTTP E2E → ${BASE}\n`);
 
+  // ---- 0. 先等平台就绪：CI 里"平台还没起来"曾经表现为登录 401，排查方向完全错了
+  let ready = false;
+  for (let i = 0; i < 40; i += 1) {
+    try {
+      const r = await fetch(`${BASE}/healthz`);
+      if (r.ok) {
+        ready = true;
+        break;
+      }
+    } catch {
+      /* 还没监听，继续等 */
+    }
+    await new Promise((res) => setTimeout(res, 500));
+  }
+  if (!ready) {
+    console.error(`✗ 平台 20s 内没有就绪（${BASE}/healthz 不可用）`);
+    process.exit(1);
+  }
   // ---- 1. 登录
   const login = await call("POST", "/api/login", { username: USER, password: PASS });
   check("登录 200", login.status === 200, `status=${login.status} ${login.text.slice(0, 120)}`);

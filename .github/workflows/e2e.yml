@@ -51,10 +51,16 @@ jobs:
           FLINKOPS_ADMIN_PASSWORD: admin
         run: |
           ./target/debug/flinkops > /tmp/flinkops.log 2>&1 &
-          for i in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:8090/healthz && break || sleep 1
+          ok=0
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8090/healthz >/dev/null 2>&1; then ok=1; break; fi
+            sleep 1
           done
           cat /tmp/flinkops.log
+          if [ "$ok" != "1" ]; then
+            echo "::error::平台 40s 内没有就绪，日志见上（常见原因：迁移失败、端口占用、租约冲突）"
+            exit 1
+          fi
 
       - name: HTTP E2E
         env:
