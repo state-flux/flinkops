@@ -100,11 +100,7 @@ export function compareValues(x: Sortable, y: Sortable, dir: 1 | -1): number {
  *
  * `get` 取排序用的**原始值**（不是显示文本）；取不到就返回 null。
  */
-export function sortRows<T>(
-  rows: readonly T[],
-  get: (row: T) => Sortable,
-  dir: 1 | -1,
-): T[] {
+export function sortRows<T>(rows: readonly T[], get: (row: T) => Sortable, dir: 1 | -1): T[] {
   return rows
     .map((row, i) => ({ row, i, v: get(row) }))
     .sort((a, b) => {

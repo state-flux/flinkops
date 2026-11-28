@@ -246,10 +246,15 @@ function explainExecution() {
   }
   const gw = (cur.value?.features ?? []).find((f) => f.id === "sql_gateway");
   if (gw && !gw.available) {
-    notify(gw.reason ?? t("sql.versionTooOld", {
-      cluster: picked.value,
-      version: cur.value?.flinkVersion ?? "1.15",
-    }), "warn", 11000);
+    notify(
+      gw.reason ??
+        t("sql.versionTooOld", {
+          cluster: picked.value,
+          version: cur.value?.flinkVersion ?? "1.15",
+        }),
+      "warn",
+      11000,
+    );
     return;
   }
   // 老后端（没有 features 字段）时退回本地版本比较

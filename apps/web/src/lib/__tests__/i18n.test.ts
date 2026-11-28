@@ -1,6 +1,7 @@
-// @ts-nocheck
-// 这个测试会读源码文件做全量 key 扫描，需要 Node API；仓库没有装 @types/node（离线环境），
-// 所以整文件关掉类型检查——vitest 本身用 esbuild，不受影响。
+// 这个测试会读源码文件做全量 key 扫描，需要 Node API。
+// 不引入 @types/node（离线装不了、也会把 Node 全局混进浏览器类型空间），
+// 改为 `src/types/node-min.d.ts` 里的最小声明——所以这里**不需要** @ts-nocheck
+// （它会被 ESLint 的 ban-ts-comment 判错，CI 曾因此变红）。
 // i18n 的最小回归：字典完整性 + 占位符替换 + 语言切换。
 //
 // 这三条正是 i18n 最容易坏的地方：新 key 只加了一边、`{name}` 拼错、
@@ -29,9 +30,12 @@ function usedKeys(): Map<string, string[]> {
     if (rel.includes("__tests__") || rel.includes("/i18n/")) continue;
     const text = readFileSync(f, "utf8");
     for (const m of text.matchAll(/\bt\(\s*["'`]([a-zA-Z0-9_.-]+)["'`]/g)) {
-      const list = out.get(m[1]) ?? [];
+      // noUncheckedIndexedAccess：捕获组类型是 string | undefined，先窄化再当 key 用
+      const key = m[1];
+      if (!key) continue;
+      const list = out.get(key) ?? [];
       list.push(rel);
-      out.set(m[1], list);
+      out.set(key, list);
     }
   }
   return out;
@@ -39,7 +43,12 @@ function usedKeys(): Map<string, string[]> {
 
 function dictKeys(file: string): Set<string> {
   const text = readFileSync(join(process.cwd(), "src/lib/i18n", file), "utf8");
-  return new Set([...text.matchAll(/"([a-zA-Z0-9_.-]+)"\s*:/g)].map((m) => m[1]));
+  const out = new Set<string>();
+  for (const m of text.matchAll(/"([a-zA-Z0-9_.-]+)"\s*:/g)) {
+    const key = m[1];
+    if (key) out.add(key);
+  }
+  return out;
 }
 
 describe("i18n", () => {
@@ -125,7 +134,9 @@ describe("i18n", () => {
     const missZh = [...used.keys()].filter((k) => !zh.has(k));
     const missEn = [...used.keys()].filter((k) => !en.has(k));
     const fmt = (keys: string[], dict: Set<string>) =>
-      keys.map((k) => `${k}（${used.get(k)?.slice(0, 2).join(",")}）${dict.has(k) ? "" : ""}`).join("; ");
+      keys
+        .map((k) => `${k}（${used.get(k)?.slice(0, 2).join(",")}）${dict.has(k) ? "" : ""}`)
+        .join("; ");
     expect(missZh, `zh.ts 缺少：${fmt(missZh, zh)}`).toEqual([]);
     expect(missEn, `en.ts 缺少：${fmt(missEn, en)}`).toEqual([]);
   });

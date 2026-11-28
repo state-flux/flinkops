@@ -71,7 +71,12 @@ const cols = computed(() => [
   { key: "name", label: t("sess.col.cluster") },
   { key: "ver", label: t("sess.col.versionImage") },
   { key: "jm", label: "JobManager" },
-  { key: "tm", label: t("sess.col.tmPool"), align: "right" as const, sortValue: (r: Record<string, unknown>) => (r.tmSort as number | null) ?? null },
+  {
+    key: "tm",
+    label: t("sess.col.tmPool"),
+    align: "right" as const,
+    sortValue: (r: Record<string, unknown>) => (r.tmSort as number | null) ?? null,
+  },
   {
     key: "slotUse",
     label: t("sess.col.slotUse"),

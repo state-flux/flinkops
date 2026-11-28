@@ -60,7 +60,13 @@ const drift = useQuery({
       scanned: number;
       checked: number;
       driftedCount: number;
-      drifted: { job: string; name: string; cluster: string; namespace: string; fields: { path?: string }[] }[];
+      drifted: {
+        job: string;
+        name: string;
+        cluster: string;
+        namespace: string;
+        fields: { path?: string }[];
+      }[];
       unknown: string[];
       skipped: string[];
       note: string;
@@ -152,7 +158,15 @@ const runtime = (startedAt?: string) => {
 };
 // null = 还没采到（不是 0）：显示"—"，不要显示 LOW
 const bpText = (ms: number | null) =>
-  ms == null || !Number.isFinite(ms) ? "—" : ms > 500 ? "HIGH" : ms > 100 ? "MED" : ms > 0 ? "LOW" : "—";
+  ms == null || !Number.isFinite(ms)
+    ? "—"
+    : ms > 500
+      ? "HIGH"
+      : ms > 100
+        ? "MED"
+        : ms > 0
+          ? "LOW"
+          : "—";
 // DataTable 的 row 是 Record<string, unknown>，模板里统一走这两个窄化函数
 const fmtThr = (v: unknown) => {
   const n = Number(v);
@@ -511,17 +525,27 @@ const columns = computed(() => [
       <strong class="text-warn">{{ t("jobs.driftTitle") }}</strong>
       <span class="text-fg-2">
         {{ t("jobs.driftScanned", { n: drift.data.value.checked, all: drift.data.value.scanned })
-        }}{{ drift.data.value.unknown.length ? t("jobs.driftUnknownN", { n: drift.data.value.unknown.length }) : "" }}
+        }}{{
+          drift.data.value.unknown.length
+            ? t("jobs.driftUnknownN", { n: drift.data.value.unknown.length })
+            : ""
+        }}
       </span>
       <button class="ml-auto text-fg-2 hover:text-primary" @click="driftOpen = false">
         {{ t("common.collapse") }}
       </button>
     </div>
     <ul class="mt-2 flex flex-col gap-1">
-      <li v-for="d in drift.data.value.drifted" :key="d.job" class="flex flex-wrap items-baseline gap-2">
-        <a class="text-fg-1 hover:text-primary" :href="`/jobs/${d.cluster}/${d.namespace}/${d.name}`">{{
-          d.name
-        }}</a>
+      <li
+        v-for="d in drift.data.value.drifted"
+        :key="d.job"
+        class="flex flex-wrap items-baseline gap-2"
+      >
+        <a
+          class="text-fg-1 hover:text-primary"
+          :href="`/jobs/${d.cluster}/${d.namespace}/${d.name}`"
+          >{{ d.name }}</a
+        >
         <span class="text-3xs text-fg-2">{{ d.cluster }}/{{ d.namespace }}</span>
         <code
           v-for="f in d.fields.slice(0, 3)"
@@ -529,7 +553,9 @@ const columns = computed(() => [
           class="rounded border border-line bg-surface-2 px-1 font-mono text-3xs"
           >{{ f.path }}</code
         >
-        <span v-if="d.fields.length > 3" class="text-3xs text-fg-2">+{{ d.fields.length - 3 }}</span>
+        <span v-if="d.fields.length > 3" class="text-3xs text-fg-2"
+          >+{{ d.fields.length - 3 }}</span
+        >
       </li>
       <li v-if="!drift.data.value.drifted.length" class="text-fg-2">{{ t("jobs.driftClean") }}</li>
     </ul>
@@ -763,12 +789,14 @@ const columns = computed(() => [
       <div class="mt-0.5 font-mono text-3xs text-fg-2">{{ row.cluster }} / {{ row.namespace }}</div>
       <div class="mt-2 grid grid-cols-2 gap-1 text-2xs">
         <div class="flex justify-between">
-          <span class="text-fg-2">{{ t("jobs.col.throughput") }}</span
-          ><span class="font-mono">{{ fmtThr(row.thr) }}</span>
+          <span class="text-fg-2">{{ t("jobs.col.throughput") }}</span><span class="font-mono">{{
+            fmtThr(row.thr)
+          }}</span>
         </div>
         <div class="flex justify-between">
-          <span class="text-fg-2">{{ t("jobs.col.backpressure") }}</span
-          ><span class="font-mono">{{ bpText(row.bp) }}</span>
+          <span class="text-fg-2">{{ t("jobs.col.backpressure") }}</span><span class="font-mono">{{
+            bpText(row.bp)
+          }}</span>
         </div>
         <div class="flex justify-between">
           <span class="text-fg-2">{{ t("jobs.col.parallelism") }}</span><span class="font-mono">{{

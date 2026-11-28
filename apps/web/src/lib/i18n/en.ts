@@ -62,7 +62,8 @@ export const en: Record<string, string> = {
   "login.tagline": "Run Flink jobs for real.",
   "login.subtitle": "Flink Kubernetes Operator console · jobs / metrics / read-only UI proxy",
   "login.signIn": "Sign in",
-  "login.hint": "Accounts are managed by the platform admin; see README → First sign-in for the initial account",
+  "login.hint":
+    "Accounts are managed by the platform admin; see README → First sign-in for the initial account",
   "login.username": "Username",
   "login.password": "Password",
   "login.totp": "Two-factor code",
@@ -1972,7 +1973,8 @@ export const en: Record<string, string> = {
   // ---- cost & resource governance
   "nav.cost": "Cost",
   "page.cost": "Cost & Resource Governance",
-  "cost.sub": "Request-based costing: turn resource requests into money, and surface over-provision and idle jobs",
+  "cost.sub":
+    "Request-based costing: turn resource requests into money, and surface over-provision and idle jobs",
   "cost.priceCpu": "per core/month",
   "cost.priceMem": "per GiB/month",
   "cost.apply": "Recalculate",
@@ -2000,7 +2002,8 @@ export const en: Record<string, string> = {
   "cost.idleAction": "suspend or delete",
   "cost.empty": "No data",
   "cost.noIdle": "No idle jobs",
-  "cost.caliber": "Basis: K8s requests (not actual usage), {h} hours/month; override prices above or via settings price_cpu_core_month / price_mem_gib_month",
+  "cost.caliber":
+    "Basis: K8s requests (not actual usage), {h} hours/month; override prices above or via settings price_cpu_core_month / price_mem_gib_month",
   "jd.driftTitle": "Drift",
   "jd.driftHint": "Current spec vs operator's lastReconciledSpec (edited outside the platform?)",
   "jd.driftYes": "Drifted",
@@ -2020,7 +2023,8 @@ export const en: Record<string, string> = {
   "set.cost.storage": "per GB storage / month (0 = off)",
   "set.cost.currency": "Currency symbol",
   "set.cost.toCost": "Open cost page",
-  "set.cost.note": "Basis: K8s requests (not actual usage), 730 hours/month. Save and the cost page recalculates.",
+  "set.cost.note":
+    "Basis: K8s requests (not actual usage), 730 hours/month. Save and the cost page recalculates.",
   "cost.toSettings": "Price settings",
   "cost.priceFromSettings": "prices come from settings",
   "jobs.driftTip": "Compare spec with operator's lastReconciledSpec (edited outside the platform?)",
@@ -2037,6 +2041,7 @@ export const en: Record<string, string> = {
   "scale.inPlaceOk": "In-place: no restart, no savepoint",
   "scale.restartWarn": "Redeploy: the job restarts and may lose one checkpoint",
   "bg.abort": "Abort blue-green",
-  "bg.abortConfirm": "The operator will drop the new deployment and keep the running one. Continue?",
+  "bg.abortConfirm":
+    "The operator will drop the new deployment and keep the running one. Continue?",
   "bg.promoteUnavailable": "Blue-green switchover is automatic; there is no promote API",
 };

@@ -11,7 +11,12 @@ import { t } from "../lib/i18n";
 import { notify } from "../lib/notify";
 import { request } from "../api/client";
 
-type Price = { cpuCoreMonth: number; memGibMonth: number; storageGbMonth?: number; currency: string };
+type Price = {
+  cpuCoreMonth: number;
+  memGibMonth: number;
+  storageGbMonth?: number;
+  currency: string;
+};
 type Row = {
   cluster: string;
   namespace: string;
@@ -100,7 +105,9 @@ const nsRows = computed(() =>
       >
         {{ t("cost.apply") }}
       </button>
-      <a href="/settings" class="text-xs text-fg-2 hover:text-primary">{{ t("cost.toSettings") }}</a>
+      <a href="/settings" class="text-xs text-fg-2 hover:text-primary">{{
+        t("cost.toSettings")
+      }}</a>
     </template>
   </PageHead>
 
@@ -110,11 +117,20 @@ const nsRows = computed(() =>
   </div>
   <template v-else-if="s">
     <div class="grid gap-3" style="grid-template-columns: repeat(4, minmax(0, 1fr))">
-      <Kpi :label="t('cost.total')" :value="fmt(s.totalMonthly)" :hint="t('cost.totalHint', { h: String(s.hoursPerMonth) })" />
+      <Kpi
+        :label="t('cost.total')"
+        :value="fmt(s.totalMonthly)"
+        :hint="t('cost.totalHint', { h: String(s.hoursPerMonth) })"
+      />
       <Kpi
         :label="t('cost.over')"
         :value="fmt(s.overprovisionMonthly)"
-        :hint="t('cost.overCoverage', { n: String(s.overprovisionJobs ?? 0), m: String(s.billedJobs ?? 0) })"
+        :hint="
+          t('cost.overCoverage', {
+            n: String(s.overprovisionJobs ?? 0),
+            m: String(s.billedJobs ?? 0),
+          })
+        "
         tone="warn"
       />
       <Kpi :label="t('cost.cpu')" :value="`${s.totalCpuCores}`" :hint="t('cost.cpuHint')" />
@@ -133,15 +149,25 @@ const nsRows = computed(() =>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="[r, cost] in s.topJobs" :key="`${r.cluster}/${r.namespace}/${r.name}`" class="border-t border-line-2/50">
+            <tr
+              v-for="[r, cost] in s.topJobs"
+              :key="`${r.cluster}/${r.namespace}/${r.name}`"
+              class="border-t border-line-2/50"
+            >
               <td class="px-3 py-1.5">
-                <a class="text-fg-1 hover:text-primary" :href="`/jobs/${r.cluster}/${r.namespace}/${r.name}`">{{
-                  r.name
-                }}</a>
+                <a
+                  class="text-fg-1 hover:text-primary"
+                  :href="`/jobs/${r.cluster}/${r.namespace}/${r.name}`"
+                  >{{ r.name }}</a
+                >
                 <span class="ml-1 text-3xs text-fg-2">{{ r.cluster }}/{{ r.namespace }}</span>
               </td>
-              <td class="px-3 py-1.5 text-right font-mono">{{ r.jmCpu + r.tmCpu * r.tmReplicas }}</td>
-              <td class="px-3 py-1.5 text-right font-mono">{{ (r.jmMemGib + r.tmMemGib * r.tmReplicas).toFixed(0) }}</td>
+              <td class="px-3 py-1.5 text-right font-mono">
+                {{ r.jmCpu + r.tmCpu * r.tmReplicas }}
+              </td>
+              <td class="px-3 py-1.5 text-right font-mono">
+                {{ (r.jmMemGib + r.tmMemGib * r.tmReplicas).toFixed(0) }}
+              </td>
               <td class="px-3 py-1.5 text-right font-mono">{{ fmt(cost) }}</td>
             </tr>
             <tr v-if="!s.topJobs.length">
@@ -154,8 +180,14 @@ const nsRows = computed(() =>
       <Card :title="t('cost.byNs')" :hint="t('cost.byNsHint')" :pad="false">
         <table class="w-full text-xs">
           <tbody>
-            <tr v-for="r in nsRows" :key="`${r.cluster}/${r.namespace}`" class="border-t border-line-2/50">
-              <td class="px-3 py-1.5">{{ r.cluster }} / <span class="font-mono">{{ r.namespace }}</span></td>
+            <tr
+              v-for="r in nsRows"
+              :key="`${r.cluster}/${r.namespace}`"
+              class="border-t border-line-2/50"
+            >
+              <td class="px-3 py-1.5">
+                {{ r.cluster }} / <span class="font-mono">{{ r.namespace }}</span>
+              </td>
               <td class="px-3 py-1.5 text-right font-mono">{{ fmt(r.cost) }}</td>
             </tr>
             <tr v-if="!nsRows.length">
@@ -177,12 +209,22 @@ const nsRows = computed(() =>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="r in s.idleJobs" :key="`${r.cluster}/${r.namespace}/${r.name}`" class="border-t border-line-2/50">
+          <tr
+            v-for="r in s.idleJobs"
+            :key="`${r.cluster}/${r.namespace}/${r.name}`"
+            class="border-t border-line-2/50"
+          >
             <td class="px-3 py-1.5">
-              <a class="text-fg-1 hover:text-primary" :href="`/jobs/${r.cluster}/${r.namespace}/${r.name}`">{{ r.name }}</a>
+              <a
+                class="text-fg-1 hover:text-primary"
+                :href="`/jobs/${r.cluster}/${r.namespace}/${r.name}`"
+                >{{ r.name }}</a
+              >
             </td>
             <td class="px-3 py-1.5">{{ r.state }}</td>
-            <td class="px-3 py-1.5 text-right font-mono">{{ r.slotsUsed ?? "—" }} / {{ r.slotsTotal ?? "—" }}</td>
+            <td class="px-3 py-1.5 text-right font-mono">
+              {{ r.slotsUsed ?? "—" }} / {{ r.slotsTotal ?? "—" }}
+            </td>
             <td class="px-3 py-1.5 text-right text-fg-2">{{ t("cost.idleAction") }}</td>
           </tr>
           <tr v-if="!s.idleJobs.length">

@@ -30,7 +30,9 @@ const q = useQuery({
   refetchInterval: 60_000,
 });
 
-const topo = computed(() => (q.data?.value ?? {}) as { vertices?: Vertex[]; edges?: Edge[]; note?: string });
+const topo = computed(
+  () => (q.data?.value ?? {}) as { vertices?: Vertex[]; edges?: Edge[]; note?: string },
+);
 const vertices = computed(() => topo.value.vertices ?? []);
 const edges = computed(() => topo.value.edges ?? []);
 const shortId = (id?: string) => (id ? id.slice(0, 8) : "—");
@@ -49,7 +51,12 @@ const num = (v?: number | null) => (v == null ? "—" : Math.round(v));
         </tr>
       </thead>
       <tbody>
-        <tr v-for="v in vertices" :key="String(v.id)" class="border-t border-line-2/50" :title="String(v.id)">
+        <tr
+          v-for="v in vertices"
+          :key="String(v.id)"
+          class="border-t border-line-2/50"
+          :title="String(v.id)"
+        >
           <td class="px-3 py-1.5">
             <span class="font-mono text-3xs text-fg-2">{{ shortId(v.id) }}</span>
             <span class="ml-2 text-fg-1">{{ v.name || "—" }}</span>

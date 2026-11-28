@@ -40,14 +40,20 @@ const info = computed(() => {
     <div class="flex flex-wrap items-center gap-2 text-xs">
       <Badge :tone="info.drifted === true ? 'warn' : info.drifted === false ? 'ok' : 'idle'">
         {{
-          info.drifted === true ? t("jd.driftYes") : info.drifted === false ? t("jd.driftNo") : t("jd.driftUnknown")
+          info.drifted === true
+            ? t("jd.driftYes")
+            : info.drifted === false
+              ? t("jd.driftNo")
+              : t("jd.driftUnknown")
         }}
       </Badge>
       <span v-if="info.note" class="text-fg-2">{{ info.note }}</span>
     </div>
     <div v-if="info.fields.length" class="mt-2 flex flex-col gap-1 text-xs">
       <div v-for="f in info.fields" :key="String(f.path)" class="flex items-start gap-2">
-        <code class="shrink-0 rounded border border-line bg-surface-2 px-1 font-mono text-3xs">{{ f.path }}</code>
+        <code class="shrink-0 rounded border border-line bg-surface-2 px-1 font-mono text-3xs">{{
+          f.path
+        }}</code>
         <span class="text-fg-2">{{ f.before ?? "—" }} → {{ f.after ?? "—" }}</span>
       </div>
     </div>

@@ -588,8 +588,15 @@ export type SessionCluster = {
 
 /** 一条特性的可用性（后端 `flinkops_core::compat` 求值，前端只读） */
 export type FeatureState = {
-  id: "sql_gateway" | "watermark_alignment" | "async_profiler" | "unaligned_checkpoints" |
-    "snapshot_crd" | "blue_green_crd" | "session_job_crd" | string;
+  id:
+    | "sql_gateway"
+    | "watermark_alignment"
+    | "async_profiler"
+    | "unaligned_checkpoints"
+    | "snapshot_crd"
+    | "blue_green_crd"
+    | "session_job_crd"
+    | string;
   label: string;
   available: boolean;
   reason?: string;

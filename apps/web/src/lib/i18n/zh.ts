@@ -1917,7 +1917,8 @@ export const zh: Record<string, string> = {
   "cost.idleAction": "挂起或删除",
   "cost.empty": "没有数据",
   "cost.noIdle": "没有闲置作业",
-  "cost.caliber": "口径：按 K8s request 计费（不是实际用量），{h} 小时/月；单价可在上方覆盖，或由设置项 price_cpu_core_month / price_mem_gib_month 提供",
+  "cost.caliber":
+    "口径：按 K8s request 计费（不是实际用量），{h} 小时/月；单价可在上方覆盖，或由设置项 price_cpu_core_month / price_mem_gib_month 提供",
   "jd.driftTitle": "漂移检测",
   "jd.driftHint": "当前 spec 与 operator 记录的 lastReconciledSpec 的差异（有人绕过平台改过？）",
   "jd.driftYes": "存在漂移",
@@ -1937,7 +1938,8 @@ export const zh: Record<string, string> = {
   "set.cost.storage": "每 GB 存储 / 月（元，0=不计）",
   "set.cost.currency": "币种符号",
   "set.cost.toCost": "去看成本页",
-  "set.cost.note": "口径：按 K8s request 计费（不是实际用量），730 小时/月。改完点保存，成本页会自动重算。",
+  "set.cost.note":
+    "口径：按 K8s request 计费（不是实际用量），730 小时/月。改完点保存，成本页会自动重算。",
   "cost.toSettings": "单价设置",
   "cost.priceFromSettings": "单价来自设置项",
   "jobs.driftTip": "对比 spec 与 operator 记录的 lastReconciledSpec（有人绕过平台改过 CRD？）",

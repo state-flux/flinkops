@@ -175,7 +175,8 @@ const sem = computed(() => {
   const r = raw as LooseJson;
   return {
     checkpointing: String(r.checkpointing ?? "—"),
-    interval: r.checkpointIntervalSecs == null ? "" : `${Math.round(Number(r.checkpointIntervalSecs))}s`,
+    interval:
+      r.checkpointIntervalSecs == null ? "" : `${Math.round(Number(r.checkpointIntervalSecs))}s`,
     rpo: r.maxRpoSecs == null ? "" : `${Math.round(Number(r.maxRpoSecs))}s`,
     restorePoint: String(r.restorePoint ?? "—"),
     upgradeMode: String(r.upgradeMode ?? "—"),
@@ -1420,11 +1421,7 @@ watch(yamlRedacted, async (redacted) => {
             <span class="text-fg-1">{{ sem.restorePoint }}</span>
           </div>
           <div v-if="sem.gaps.length" class="mt-1 flex flex-col gap-1">
-            <div
-              v-for="g in sem.gaps"
-              :key="g"
-              class="flex items-start gap-2 text-warn"
-            >
+            <div v-for="g in sem.gaps" :key="g" class="flex items-start gap-2 text-warn">
               <span class="shrink-0">·</span><span>{{ g }}</span>
             </div>
           </div>
@@ -1662,7 +1659,7 @@ watch(yamlRedacted, async (redacted) => {
       <span class="text-fg-2">{{ t("jd.cacheNote") }}</span>
     </div>
 
-        <!-- 漂移 / 拓扑：已抽成组件（7.10 前端拆分），详情页只负责布局 -->
+    <!-- 漂移 / 拓扑：已抽成组件（7.10 前端拆分），详情页只负责布局 -->
     <JobDriftCard :cluster="p.cluster" :ns="p.ns" :name="p.name" :active="tab === 'metrics'" />
     <JobTopologyCard :cluster="p.cluster" :ns="p.ns" :name="p.name" :active="tab === 'metrics'" />
     <Card
