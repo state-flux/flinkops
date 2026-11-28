@@ -118,7 +118,12 @@ async function main() {
   const jobs = await call("GET", `/api/jobs?cluster=${CLUSTER}&namespace=${NS}`);
   const items = jobs.json?.items || [];
   check("作业列表 200", jobs.status === 200);
-  check("列表非空", items.length > 0, `count=${items.length}`);
+  // 无集群模式下列表本来就该是空的：0 行是正确状态，不是故障
+  if (NO_CLUSTER) {
+    skip("列表非空", `无集群模式（count=${items.length}）`);
+  } else {
+    check("列表非空", items.length > 0, `count=${items.length}`);
+  }
   const target = items.find((j) => j.name === JOB);
   if (NO_CLUSTER || !target) {
     skip(`目标作业存在（${JOB}）`, NO_CLUSTER ? "无集群模式" : "列表里没有该作业");

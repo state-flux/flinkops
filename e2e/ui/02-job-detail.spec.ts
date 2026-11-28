@@ -10,6 +10,8 @@ const JOB = process.env.E2E_JOB || "ant-data-supplier-api-data-etl";
 
 test.beforeEach(async ({ page }) => {
   await page.goto("/login");
+  // 登录页不预填账号（安全审计要求），用户名必须显式填
+  await page.fill('input[autocomplete="username"]', USER);
   await page.fill('input[type="password"]', PASS);
   await page.click('button:has-text("登录")');
   await expect(page).toHaveURL(/^(?!.*\/login).*$/, { timeout: 20_000 });

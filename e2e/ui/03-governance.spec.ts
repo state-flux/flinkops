@@ -1,10 +1,13 @@
 // 治理面：成本页 / 告警中心 / 审计日志 —— 这三页是"平台值不值钱"的证据页。
 import { expect, test } from "@playwright/test";
 
+const USER = process.env.E2E_USER || "admin";
 const PASS = process.env.E2E_PASS || "admin";
 
 test.beforeEach(async ({ page }) => {
   await page.goto("/login");
+  // 登录页不预填账号（安全审计要求），用户名必须显式填
+  await page.fill('input[autocomplete="username"]', USER);
   await page.fill('input[type="password"]', PASS);
   await page.click('button:has-text("登录")');
   await expect(page).toHaveURL(/^(?!.*\/login).*$/, { timeout: 20_000 });

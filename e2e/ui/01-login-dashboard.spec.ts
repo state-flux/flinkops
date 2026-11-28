@@ -12,6 +12,8 @@ test("登录后进入总览，能看到作业数与告警入口", async ({ page 
   // 未登录会被导到 /login
   await expect(page).toHaveURL(/\/login/);
 
+  // 登录页不预填账号（安全审计要求），用户名必须显式填
+  await page.fill('input[autocomplete="username"]', USER);
   await page.fill('input[type="password"]', PASS);
   await page.click('button:has-text("登录")');
 
@@ -28,6 +30,8 @@ test("登录后进入总览，能看到作业数与告警入口", async ({ page 
 
 test("侧边栏能进作业管理并列出作业", async ({ page }) => {
   await page.goto("/login");
+  // 登录页不预填账号（安全审计要求），用户名必须显式填
+  await page.fill('input[autocomplete="username"]', USER);
   await page.fill('input[type="password"]', PASS);
   await page.click('button:has-text("登录")');
   await expect(page).toHaveURL(/^(?!.*\/login).*$/, { timeout: 20_000 });
