@@ -329,16 +329,28 @@ async fn main() -> anyhow::Result<()> {
 
     // 双击启动（便携包 / 安装包）时，控制台里要能一眼看到"去哪儿访问"。
     // 横幅刻意全用 ASCII：Windows 控制台默认代码页不是 UTF-8，中文会变乱码。
+    //
+    // **绝不打印口令**：以前这里写死 `/ admin`，等于把默认凭据印在日志里
+    // （journald / 容器日志 / 截图都会带着走）。现在只说"密码来自哪个变量"，
+    // 只有检测到仍在用默认口令时才单独告警一次。
+    let default_pwd = cfg.admin_password == "admin";
     let local_url = format!("http://{}:{}", display_host(&cfg.bind), cfg.bind.port());
     println!(
         "\n  FlinkOps {ver} is running\n  \
          open:   {url}\n  \
-         login:  {user} / admin   (change the password after the first login)\n  \
+         login:  {user}  (password from FLINKOPS_ADMIN_PASSWORD)\n  \
          config: .env next to the exe (or env vars)   stop: Ctrl-C\n",
         ver = env!("CARGO_PKG_VERSION"),
         url = local_url,
         user = cfg.admin_user,
     );
+    if default_pwd {
+        println!(
+            "  WARNING: FLINKOPS_ADMIN_PASSWORD is not set, using the built-in default.\n  \
+             Change it now: sign in, then set a new password on the Settings page.\n  \
+             Details: README -> 首次登录 / First sign-in\n"
+        );
+    }
     if cfg.open_browser {
         open_browser(&local_url);
     }

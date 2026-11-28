@@ -88,7 +88,24 @@ export FLINKOPS_CLUSTERS="prod=$HOME/.kube/config"   # or id=incluster
 export FLINKOPS_STORE="sqlite://./data/flinkops.db?mode=rwc"
 export FLINKOPS_WEB_DIR="./apps/web/dist"            # run the web build first
 
-cargo run -p flinkops-api --bin flinkops             # http://127.0.0.1:8080  admin/admin
+cargo run -p flinkops-api --bin flinkops             # http://127.0.0.1:8080
+```
+
+### First sign-in (the initial account lives here, not on the login page)
+
+The login page **prefills nothing** and shows no default credentials. The bootstrap
+account comes from the environment:
+
+| Variable | Default | Notes |
+|---|---|---|
+| `FLINKOPS_ADMIN_USER` | `admin` | built-in administrator name |
+| `FLINKOPS_ADMIN_PASSWORD` | `admin` | **unset = built-in default**; startup prints a WARNING |
+
+Change the password right after the first login. For production, inject it from a Secret:
+
+```bash
+kubectl create secret generic flinkops-auth --from-literal=password='<strong-secret>'
+# Helm: auth.existingSecret=flinkops-auth (install fails without a Secret unless allowInlinePassword)
 ```
 
 On Windows the SQLite DSN needs **three slashes**:

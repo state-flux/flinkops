@@ -4,7 +4,18 @@ All notable changes to FlinkOps are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-11-29
+
+### Changed — 登录页不再预填/暗示初始账号
+
+- 登录页的用户名输入框**不再预填 `admin`**（`ref("admin")` → `ref("")`），
+  密码框也去掉了误用的 placeholder（它之前显示的是"默认 admin"）。
+- 初始账号的说明从页面移到文档：`README.md` / `README.zh-CN.md` 新增
+  **「首次登录 / First sign-in」**小节（环境变量名、默认值、首次必改、生产用 Secret）。
+- 启动横幅**不再打印口令**：原来是 `login: admin / admin`（等于把默认凭据写进
+  journald/容器日志/截图），现在是 `login: admin  (password from FLINKOPS_ADMIN_PASSWORD)`；
+  仅当检测到仍在用内置默认口令时，额外打一条 WARNING 并指向 README。
+- 背景：审计里"默认凭据 = 登录即接管"是高危项，页面预填与日志回显都属于同一类问题。
 
 ### Added — P1/P2 收尾：空闲回收 / 模板档位 / 事件因果链 / SLO / SSO / 前端拆分
 

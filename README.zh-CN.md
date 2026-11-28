@@ -60,7 +60,24 @@ export FLINKOPS_CLUSTERS="prod=$HOME/.kube/config"     # 或 id=incluster
 export FLINKOPS_STORE="sqlite://./data/flinkops.db?mode=rwc"
 export FLINKOPS_WEB_DIR="./apps/web/dist"               # 先 npm run build
 
-cargo run -p flinkops-api --bin flinkops                # http://127.0.0.1:8080  admin/admin
+cargo run -p flinkops-api --bin flinkops                # http://127.0.0.1:8080
+```
+
+### 首次登录（初始账号在这里，不在登录页）
+
+登录页**不预填任何账号密码**，也不会显示默认凭据。初始账号由环境变量决定：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `FLINKOPS_ADMIN_USER` | `admin` | 内置管理员用户名 |
+| `FLINKOPS_ADMIN_PASSWORD` | `admin` | **没设就用内置默认口令**，启动横幅会打一条 WARNING |
+
+首次登录后请立刻在「设置 → 账号安全」改密码（内置账号的密码以环境变量为准时，
+改密码要改环境变量并重启；库内账号则直接改库内密码）。生产部署请用 Secret 注入：
+
+```bash
+kubectl create secret generic flinkops-auth --from-literal=password='<强口令>'
+# Helm：auth.existingSecret=flinkops-auth（不给 Secret 且不开 allowInlinePassword 会拒绝安装）
 ```
 
 Windows 上 SQLite 路径必须用**三斜杠 + 正斜杠**（否则会被当成 host 解析）：`sqlite:///D:/work/flinkops/data/flinkops.db?mode=rwc`。

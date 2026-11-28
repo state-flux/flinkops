@@ -7,7 +7,9 @@ import { t } from "../lib/i18n";
 
 const router = useRouter();
 const route = useRoute();
-const username = ref("admin");
+// 不预填任何账号：页面上出现 admin 等于把默认凭据印在登录框里。
+// 初始账号说明放在 README（部署文档），而不是输入框。
+const username = ref("");
 const password = ref("");
 // 开了两步验证的账号需要动态码；输入框在有需要时显示（先登录一次拿到错误码）
 const totp = ref("");
@@ -95,6 +97,7 @@ const env = computed(() => ver.data?.value);
             <input
               v-model="username"
               autocomplete="username"
+              placeholder=""
               class="rounded-[9px] border border-[#e2e8f0] px-3 py-2 text-sm2 text-[#0f172a] outline-none focus:border-[#ff6b81] focus:ring-2 focus:ring-[#ff6b81]/15"
             />
           </label>
@@ -104,7 +107,6 @@ const env = computed(() => ver.data?.value);
               v-model="password"
               type="password"
               autocomplete="current-password"
-              :placeholder="t('login.usernamePlaceholder')"
               class="rounded-[9px] border border-[#e2e8f0] px-3 py-2 text-sm2 text-[#0f172a] outline-none focus:border-[#ff6b81] focus:ring-2 focus:ring-[#ff6b81]/15"
             />
           </label>
