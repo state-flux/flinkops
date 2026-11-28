@@ -121,6 +121,24 @@ pub fn is_mcp(headers: &HeaderMap) -> bool {
     bearer_parts(headers).is_some()
 }
 
+/// 校验 Bearer 并返回 Token（无效 / 过期 / 撤销 → None）。
+///
+/// 与 `peek` 的区别：这里把"是不是真实有效的机器身份"一次性判完。
+/// RBAC/CSRF 的跳过条件必须建立在这个结果之上，而不是建立在 `Authorization` 头的**形状**上
+/// ——否则任何一个 viewer 塞个假 Bearer 就能跳过全部授权检查。
+pub async fn peek_valid(st: &AppState, headers: &HeaderMap) -> Option<McpToken> {
+    if !is_mcp(headers) {
+        return None;
+    }
+    match peek(st, headers).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = %e, "mcp token validation failed");
+            None
+        }
+    }
+}
+
 /// 校验 token 本身：存在、未吊销、未过期、QPS 未超限。
 pub async fn authenticate(st: &AppState, headers: &HeaderMap) -> Result<Option<McpAuth>> {
     let Some(token) = peek(st, headers).await? else {
@@ -166,7 +184,9 @@ pub async fn peek(st: &AppState, headers: &HeaderMap) -> Result<Option<McpToken>
     Ok(Some(token))
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
+/// 常量时间比较（避免按字节提前返回泄露前缀）。
+/// 公开：告警接收端（Alertmanager webhook）也用它比对共享令牌。
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
         return false;
@@ -328,7 +348,15 @@ pub async fn gate_write(
     // 没带审批：落一条 pending，交给网页审批中心
     let id = format!("ap_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     st.store
-        .insert_mcp_approval(&id, tool, &want_hash, &target, &auth.actor, &auth.token.id)
+        .insert_mcp_approval(
+            &id,
+            tool,
+            &want_hash,
+            &target,
+            &auth.actor,
+            &auth.token.id,
+            "mcp",
+        )
         .await?;
     // 推给网页（SSE），审批中心立即可见，不用等轮询
     let _ = st.approvals_tx.send(

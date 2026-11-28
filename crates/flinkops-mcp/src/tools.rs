@@ -198,6 +198,13 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
     });
 
+    // 版本协商：客户端与平台版本不一致时，先让调用方看见，而不是等某个字段解析失败
+    v.push(ToolSpec {
+        name: "flinkops_version",
+        description: "版本协商：返回 MCP 客户端版本、平台版本与契约版本，用于排查兼容问题。",
+        schema: obj_schema(json!({}), &[]),
+    });
+
     v
 }
 
@@ -388,6 +395,19 @@ pub async fn call(p: &Platform, name: &str, args: &Value) -> Result<Value> {
             }
             p.delete(&job_path(args, "")?, approval(args).as_deref())
                 .await
+        }
+        "flinkops_version" => {
+            // 平台版本读不到不算失败：客户端照样能告诉调用方"我是谁、契约是什么版本"
+            let server = p.get("/api/version").await.unwrap_or(json!(null));
+            Ok(json!({
+                "client": {
+                    "name": "flinkops-mcp",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "contract": crate::CONTRACT_VERSION,
+                "protocol": crate::PROTOCOL_VERSION,
+                "server": server,
+            }))
         }
         other => Err(anyhow!("未知工具 {other}")),
     }

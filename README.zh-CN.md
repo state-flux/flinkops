@@ -137,11 +137,21 @@ helm install flinkops oci://ghcr.io/state-flux/charts/flinkops \
 | 后端 | DSN 示例 | 说明 |
 |---|---|---|
 | SQLite | `sqlite:///abs/path/flinkops.db?mode=rwc` | 默认，零依赖；单写者，建议单副本 |
-| PostgreSQL | `postgres://user:pass@host:5432/flinkops` | 多副本共享同一份元数据时的首选 |
+| PostgreSQL | `postgres://user:pass@host:5432/flinkops` | 元数据量大 / 需要备份策略时选它；**仍只支持单实例**（见下方租约） |
 | MySQL | `mysql://user:pass@host:3306/flinkops?charset=utf8mb4` | 可用；长文本列落 `MEDIUMTEXT`，读取走 bytes→utf8 |
 
-方言差异集中在 `crates/flinkops-store/src/dialect.rs`：占位符（Postgres 用 `$1`）、建表（MySQL 的 TEXT 不能做主键/不能带默认值）、
+| 方言差异集中在 `crates/flinkops-store/src/dialect.rs`：占位符（Postgres 用 `$1`）、建表（MySQL 的 TEXT 不能做主键/不能带默认值）、
 以及 MySQL 上 `TEXT` 被 `sqlx::Any` 报成 BLOB 的解码兼容。
+
+### 单实例是硬约束（租约）
+
+watcher、告警求值、保留期清理、MCP 令牌桶、写操作单飞表全是**进程内状态**。起两个副本不会
+"更 HA"，只会各自 watch 同一批作业 → 索引互相覆盖、告警重复、审批令牌被用两次。
+
+所以平台用 `flinkops_instance_leases` 表给自己上锁：第二个实例启动时直接退出（退出码 3）
+并打印当前持有者；持有者心跳超时（`FLINKOPS_INSTANCE_LEASE_TTL`，默认 30s）才允许接管；
+优雅停机时主动释放，滚动重启不用等 TTL。确实要多副本（只读场景）时设
+`FLINKOPS_ALLOW_MULTI_INSTANCE=1` 并自担风险。Helm chart 恒定 `strategy: Recreate`。
 
 ---
 
@@ -160,6 +170,13 @@ helm install flinkops oci://ghcr.io/state-flux/charts/flinkops \
 | `FLINKOPS_ADMIN_USER` / `_PASSWORD` | `admin` / `admin` | 生产请用 Secret |
 | `FLINKOPS_AUDIT_RETENTION_DAYS` | `90` | 审计保留天数 |
 | `FLINKOPS_DB_MAX_MB` | `512` | DB 体积告警阈值 |
+| `FLINKOPS_APPROVAL` | 开 | 高危动作（删除/取消/回滚/恢复/换镜像/大幅扩缩容）是否要二次确认；`off` 关闭 |
+| `FLINKOPS_APPROVAL_SELF` | 允许 | `forbid` = 禁止自己批自己（真正的职责分离，需要第二个管理员） |
+| `FLINKOPS_SAVEPOINT_FRESH_HOURS` | `24` | 删除/取消前的"最近一次 savepoint 是否够新鲜"窗口，超过就要 `?force=true` |
+| `FLINKOPS_NOTIFY_WEBHOOK` | 空 | 告警出站 webhook（钉钉/飞书/企微/Slack 机器人）；也可在设置页写 `notify_webhook_url` |
+| `FLINKOPS_ALERT_TOKEN` | 空 | Alertmanager 回推用的共享令牌（`X-FlinkOps-Alert-Token`）；未设则接收端拒绝服务 |
+| `FLINKOPS_INSTANCE_LEASE_TTL` | `30` | 单实例租约 TTL（秒），持有者不续期才可被接管 |
+| `FLINKOPS_ALLOW_MULTI_INSTANCE` | `false` | 放开单实例闸门（只读多副本，自担重复告警/索引覆盖风险） |
 
 kubeconfig 放 `.secrets/`（已在 `.gitignore`），不要提交进仓库。
 
@@ -212,7 +229,7 @@ kubeconfig 放 `.secrets/`（已在 `.gitignore`），不要提交进仓库。
 | 会话集群创建 | ✅ `POST /api/sessions`（基线渲染 + `mode=session` + 校验 + dryRun） |
 | WebSocket 反代 | ⚠️ 返回 501，Flink UI 降级轮询 |
 | 提交作业 | ✅ `POST /api/jobs`（校验 → 重名 → apply → 审计，支持 `?dryRun=true` 预检） |
-| **MCP（AI 客户端接入）** | ✅ `flinkops-mcp` 17 个工具 + Token/范围/QPS/一次性审批，见 [`docs/mcp-spec.md`](docs/mcp-spec.md)（HTTP transport 待补） |
+| **MCP（AI 客户端接入）** | ✅ `flinkops-mcp` 18 个工具 + Token/范围/QPS/一次性审批，见 [`docs/mcp-spec.md`](docs/mcp-spec.md)（HTTP transport 待补） |
 
 ## MCP：让 AI 客户端安全地管 Flink
 
@@ -286,7 +303,9 @@ Apache-2.0。发行物不含 JVM、不含 Flink 发行包、不含 GPL 连接器
 
 ## 已知限制
 
+- **单实例**：见上文"单实例是硬约束"——多副本会互相覆盖索引、重复告警，启动即被租约挡住
 - **动态接入的集群**：持久化在库，但 env 里的集群优先级更高（同 id 不覆盖）
 - **session cluster**：`mode` 必须是 `native` 且**无 `job` 段**（旧文档的 `mode=session` 枚举已被 operator 移除）
 - **模板生成**：白名单脱敏，`podTemplate` 整段丢弃（那里常含 AK/SK），因此模板不含 initContainer
-- **用户体系**：单账号（`FLINKOPS_ADMIN_USER/PASSWORD`），不做多租户
+- **高危动作要二次确认**：删除/取消/回滚/恢复/换镜像/大幅扩缩容走审批（`FLINKOPS_APPROVAL=off` 可关），
+  且删除/取消在"没有新鲜 savepoint"时要求 `?force=true`

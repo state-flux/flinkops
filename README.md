@@ -39,7 +39,7 @@ CRD, every action writes an audit row, and the Flink Web UI is reverse-proxied r
   auto-scaling, per-operator hotspot table, back-pressure heat map.
 - **Alerts** — threshold rules evaluated every 60s; "NodePort exposed" only fires when the
   platform itself runs in-cluster (otherwise NodePort is the only way in).
-- **MCP** — `flinkops-mcp` exposes 17 tools to AI clients with scope → resource allow-list →
+- **MCP** — `flinkops-mcp` exposes 18 tools to AI clients with scope → resource allow-list →
   QPS → one-shot human approval. See [`docs/mcp-spec.md`](docs/mcp-spec.md).
 - **Multi-cluster** — several clusters via `id=incluster` or `id=/path/kubeconfig`.
 
@@ -185,6 +185,13 @@ DDL (MySQL TEXT cannot be a key or carry a default), and the MySQL quirk where `
 | `FLINKOPS_ADMIN_USER` / `_PASSWORD` | `admin` / `admin` | use a Secret in production |
 | `FLINKOPS_AUDIT_RETENTION_DAYS` | `90` | audit retention |
 | `FLINKOPS_DB_MAX_MB` | `512` | DB size warning threshold |
+| `FLINKOPS_APPROVAL` | on | second confirmation for delete / cancel / rollback / restore / image upgrade / large scaling; `off` disables |
+| `FLINKOPS_APPROVAL_SELF` | allow | `forbid` = no self-approval (real separation of duties, needs a second admin) |
+| `FLINKOPS_SAVEPOINT_FRESH_HOURS` | `24` | delete/cancel is refused unless the last savepoint is newer than this (or `?force=true`) |
+| `FLINKOPS_NOTIFY_WEBHOOK` | empty | outbound alert webhook (DingTalk / Feishu / WeCom / Slack bot); also settable as `notify_webhook_url` |
+| `FLINKOPS_ALERT_TOKEN` | empty | shared token for Alertmanager → `/api/alerts/ingest`; the endpoint refuses to serve when unset |
+| `FLINKOPS_INSTANCE_LEASE_TTL` | `30` | single-instance lease TTL in seconds |
+| `FLINKOPS_ALLOW_MULTI_INSTANCE` | `false` | bypass the single-instance gate (read-only replicas only; duplicate alerts ahead) |
 
 Keep kubeconfigs in `.secrets/` (already git-ignored). See [`.env.example`](.env.example).
 
@@ -233,10 +240,10 @@ HTTP transport: `flinkops-mcp --http 127.0.0.1:8090` (`POST /mcp`).
 | Editor support `validate` / `diff` / `yaml` / `render` | ✅ same rules as submission |
 | Events / exceptions / snapshots | ✅ |
 | Audit (retention + size checks) | ✅ |
-| Shared store | ✅ SQLite (PVC / single instance) · PostgreSQL · MySQL (shared metadata across replicas) |
+| Shared store | ✅ SQLite (PVC / single instance) · PostgreSQL · MySQL — **single instance only** (see instance lease) |
 | Auth | ✅ local account; sessions in the shared store (survive restarts) |
 | Job submission | ✅ `POST /api/jobs` with `?dryRun=true` preflight |
-| MCP | ✅ 17 tools + token/scope/QPS/approval, see [`docs/mcp-spec.md`](docs/mcp-spec.md) |
+| MCP | ✅ 18 tools + token/scope/QPS/approval, see [`docs/mcp-spec.md`](docs/mcp-spec.md) |
 | WebSocket proxy | ⚠️ Flink UI degrades to polling in some paths |
 
 ## Testing
@@ -250,12 +257,17 @@ cargo deny check licenses             # allow-list in deny.toml
 
 ## Limitations
 
+- **Single instance**: watchers, alert evaluation, retention sweeps and the MCP rate limiter are
+  in-process state. A second instance refuses to start (instance lease, exit code 3); the Helm
+  chart pins `strategy: Recreate`.
+- **High-risk actions need confirmation**: delete / cancel / rollback / restore / image upgrade /
+  large scaling go through approval (`FLINKOPS_APPROVAL=off` disables), and delete/cancel require
+  `?force=true` when no fresh savepoint exists.
 - **Dynamically added clusters** persist in the store, but env-defined clusters win on id clash.
 - **Session clusters** need `mode: native` and **no `job` block** (the old `mode=session`
   enum was removed from the operator).
 - **Template generation** drops the whole `podTemplate` on purpose (it often carries AK/SK),
   so generated templates contain no initContainers.
-- **Single account** (`FLINKOPS_ADMIN_USER/PASSWORD`); no multi-tenancy.
 - **Checkpoint metrics from JobManager** require a PodMonitor that selects both
   `component=jobmanager` and `component=taskmanager`.
 

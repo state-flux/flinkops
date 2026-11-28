@@ -5,9 +5,11 @@ import { useQuery } from "@tanstack/vue-query";
 import PageHead from "../components/PageHead.vue";
 import Tabs from "../components/Tabs.vue";
 import Card from "../components/Card.vue";
+import JobDriftCard from "../components/JobDriftCard.vue";
+import JobTopologyCard from "../components/JobTopologyCard.vue";
 import Kpi from "../components/Kpi.vue";
 import Badge from "../components/Badge.vue";
-import { editor, jobs, request } from "../api/client";
+import { ApiError, editor, jobs, request } from "../api/client";
 import type { LooseJson, SnapshotItem } from "../api/types";
 import LineChart from "../components/charts/LineChart.vue";
 import HeatMap from "../components/charts/HeatMap.vue";
@@ -150,6 +152,50 @@ const loadErr = computed(() =>
 );
 const ck = computed<LooseJson>(() => asObj(d.value?.checkpoint));
 const sp = computed<LooseJson>(() => asObj(d.value?.savepoint));
+/// 兼容矩阵：后端按 Flink 版本 + 集群 CRD 求值，前端只读（单一事实源）。
+/// 老后端没有 features 字段时返回 true，保持原有行为不变。
+const features = computed<{ id: string; available: boolean; reason?: string }[]>(() => {
+  const raw = d.value?.features;
+  return Array.isArray(raw) ? (raw as { id: string; available: boolean; reason?: string }[]) : [];
+});
+function featAvailable(id: string): boolean {
+  if (!features.value.length) return true;
+  const f = features.value.find((x) => x.id === id);
+  return f ? f.available : true;
+}
+function featReason(id: string): string {
+  const f = features.value.find((x) => x.id === id);
+  return f && !f.available ? (f.reason ?? "") : "";
+}
+
+/// 语义体检：这个作业到底给了什么保证（后端从 flinkConfiguration 推导）
+const sem = computed(() => {
+  const raw = d.value?.semantics;
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as LooseJson;
+  return {
+    checkpointing: String(r.checkpointing ?? "—"),
+    interval: r.checkpointIntervalSecs == null ? "" : `${Math.round(Number(r.checkpointIntervalSecs))}s`,
+    rpo: r.maxRpoSecs == null ? "" : `${Math.round(Number(r.maxRpoSecs))}s`,
+    restorePoint: String(r.restorePoint ?? "—"),
+    upgradeMode: String(r.upgradeMode ?? "—"),
+    notes: (r.notes ?? []) as string[],
+    gaps: (r.gaps ?? []) as string[],
+  };
+});
+
+/// 流语义健康报告（后端用 REST 观测值算的；CRD 状态的 health 只是它的兜底）
+const hr = computed(() => {
+  const raw = d.value?.healthReport;
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as LooseJson;
+  return {
+    level: String(r.level ?? "green"),
+    score: Number(r.score ?? 100),
+    degraded: r.degraded ? String(r.degraded) : "",
+    reasons: (r.reasons ?? []) as { code?: string; severity?: string; message?: string }[],
+  };
+});
 const mv = computed(() => (metrics.data?.value as LooseJson) ?? ({} as LooseJson));
 const cfg = computed(
   () => Object.entries(spec.value?.flinkConfiguration ?? {}) as [string, string][],
@@ -437,12 +483,29 @@ async function confirmDelete() {
   }
   try {
     await jobs.remove(p.cluster, p.ns, p.name);
-    notify(t("jd.deleted", { name: p.name }), "ok");
-    delOpen.value = false;
-    await router.push("/jobs");
   } catch (e) {
-    notify((e as Error).message, "danger");
+    // 服务端状态守卫：还有没落盘的状态 → 让用户明确确认"丢状态也删"
+    const err = e as ApiError;
+    if (err.code === "state_loss_risk") {
+      const ok = await confirmDialog({
+        message: `${err.stateLossReason ?? err.message}\n\n确认丢弃状态并继续删除？`,
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        await jobs.remove(p.cluster, p.ns, p.name, true);
+      } catch (e2) {
+        notify((e2 as Error).message, "danger");
+        return;
+      }
+    } else {
+      notify((e as Error).message, "danger");
+      return;
+    }
   }
+  notify(t("jd.deleted", { name: p.name }), "ok");
+  delOpen.value = false;
+  await router.push("/jobs");
 }
 
 // 扩容
@@ -519,8 +582,17 @@ async function doUpgrade() {
     return;
   submitting.value = true;
   try {
-    const r = await jobs.setImage(p.cluster, p.ns, p.name, upImage.value.trim(), "savepoint");
-    notify(t("jd.upgrade.done", { image: r.image, mode: r.upgradeMode ?? "" }), "ok");
+    // 走编排版升级：预检 → savepoint → 切换 → 验证（失败自动回滚）。
+    // 这比直接 setImage 慢，但它会告诉我们"卡在哪一步"，而不是只回一个 200。
+    const r = await jobs.upgrade(p.cluster, p.ns, p.name, {
+      image: upImage.value.trim(),
+      upgradeMode: "savepoint",
+    });
+    notify(
+      t("jd.upgrade.done", { image: r.to, mode: r.upgradeMode ?? "" }) +
+        (r.warnings.length ? ` · ${r.warnings.length} 条提示` : ""),
+      "ok",
+    );
     upOpen.value = false;
     await detail.refetch();
   } catch (e) {
@@ -529,6 +601,84 @@ async function doUpgrade() {
     submitting.value = false;
   }
 }
+
+// ---------------------------------------------------------------- 调度面
+// podTemplate 受控编辑：后端只放行调度/资源字段，明文 env 会被拒（这里只做透传）
+const schedOpen = ref(false);
+const schedTarget = ref<"taskManager" | "jobManager" | "base">("taskManager");
+const schedJson = ref("");
+const schedBusy = ref(false);
+const schedView = ref<LooseJson | null>(null);
+const schedRec = ref<LooseJson | null>(null);
+const schedEditable = ref<LooseJson | null>(null);
+
+/// 编辑器里载入的是**可写回的结构**（`editable`），不是展示视图：
+/// 展示视图里 env 是 `{name, from}`，直接写回会被白名单拒绝。
+function schedLayer(): LooseJson {
+  const key =
+    schedTarget.value === "taskManager"
+      ? "taskManager"
+      : schedTarget.value === "jobManager"
+        ? "jobManager"
+        : "base";
+  return asObj((schedEditable.value ?? {})[key]);
+}
+
+async function loadScheduling() {
+  try {
+    const r = await request<LooseJson>(`/api/jobs/${p.cluster}/${p.ns}/${p.name}/scheduling`);
+    schedView.value = (r.view ?? null) as LooseJson | null;
+    schedEditable.value = (r.editable ?? null) as LooseJson | null;
+    schedRec.value = (r.recommended ?? null) as LooseJson | null;
+    schedJson.value = JSON.stringify({ spec: schedLayer() }, null, 2);
+  } catch (e) {
+    notify((e as Error).message, "danger");
+  }
+}
+
+function applyRecommended(which: "jobManager" | "taskManager") {
+  schedTarget.value = which;
+  const rec = (schedRec.value ?? {})[which];
+  schedJson.value = JSON.stringify(rec ?? { spec: {} }, null, 2);
+}
+
+async function saveScheduling() {
+  if (schedBusy.value) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(schedJson.value || "{}");
+  } catch (e) {
+    notify(`${t("jd.sched.badJson")}：${(e as Error).message}`, "danger");
+    return;
+  }
+  if (
+    !(await confirmDialog({
+      message: t("jd.sched.confirm", { name: p.name, target: schedTarget.value }),
+    }))
+  )
+    return;
+  schedBusy.value = true;
+  try {
+    const r = await request<{ ok: boolean; revision?: number }>(
+      `/api/jobs/${p.cluster}/${p.ns}/${p.name}/scheduling`,
+      { method: "PUT", body: JSON.stringify({ target: schedTarget.value, patch: parsed }) },
+    );
+    notify(t("jd.sched.done", { rev: String(r.revision ?? "-") }), "ok");
+    await detail.refetch();
+  } catch (e) {
+    notify((e as Error).message, "danger");
+  } finally {
+    schedBusy.value = false;
+  }
+}
+
+async function toggleScheduling() {
+  schedOpen.value = !schedOpen.value;
+  if (schedOpen.value && !schedView.value) await loadScheduling();
+}
+
+// 拓扑与漂移已抽成 components/JobTopologyCard.vue / JobDriftCard.vue（7.10 前端拆分）。
+// 这里不再重复取数：两个组件自己带 60s 缓存，详情页只负责布局。
 
 // 创建 Ingress
 async function doIngress() {
@@ -1220,6 +1370,116 @@ watch(yamlRedacted, async (redacted) => {
           }}
         </div>
       </Card>
+      <!-- 流语义健康：CRD 状态"RUNNING"不等于作业健康，这里给的是原因 -->
+      <Card v-if="hr" :title="t('jd.hrTitle')" :hint="t('jd.hrHint')">
+        <div class="flex items-center gap-2">
+          <Badge :tone="hr.level === 'green' ? 'ok' : hr.level === 'red' ? 'danger' : 'warn'">
+            {{ hr.level }} · {{ hr.score }}
+          </Badge>
+          <span v-if="hr.degraded" class="text-3xs text-fg-2">{{ hr.degraded }}</span>
+        </div>
+        <div v-if="hr.reasons.length" class="mt-2 flex flex-col gap-1">
+          <div
+            v-for="r in hr.reasons"
+            :key="String(r.code)"
+            class="flex items-start gap-2 text-xs"
+            :title="String(r.message ?? '')"
+          >
+            <code
+              class="shrink-0 rounded border border-line bg-surface-2 px-1 font-mono text-3xs"
+              :class="
+                r.severity === 'critical'
+                  ? 'text-danger'
+                  : r.severity === 'warn'
+                    ? 'text-warn'
+                    : 'text-fg-2'
+              "
+              >{{ r.code }}</code
+            >
+            <span class="text-fg-1">{{ r.message }}</span>
+          </div>
+        </div>
+        <div v-else class="mt-2 text-xs text-fg-2">{{ t("jd.hrClean") }}</div>
+      </Card>
+      <!-- 语义体检：exactly-once 吗、故障会丢多少、从哪恢复 -->
+      <Card v-if="sem" :title="t('jd.semTitle')" :hint="t('jd.semHint')">
+        <div class="flex flex-col gap-1 text-xs">
+          <div class="flex items-center gap-2">
+            <span class="w-24 shrink-0 text-fg-2">{{ t("jd.semCkpt") }}</span>
+            <span class="text-fg-1">{{ sem.checkpointing }}</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <span class="w-24 shrink-0 text-fg-2">{{ t("jd.semRpo") }}</span>
+            <span class="text-fg-1">
+              {{ sem.rpo || "—" }}
+              <span v-if="sem.interval" class="text-fg-2"> / interval {{ sem.interval }}</span>
+            </span>
+          </div>
+          <div class="flex items-center gap-2">
+            <span class="w-24 shrink-0 text-fg-2">{{ t("jd.semRestore") }}</span>
+            <span class="text-fg-1">{{ sem.restorePoint }}</span>
+          </div>
+          <div v-if="sem.gaps.length" class="mt-1 flex flex-col gap-1">
+            <div
+              v-for="g in sem.gaps"
+              :key="g"
+              class="flex items-start gap-2 text-warn"
+            >
+              <span class="shrink-0">·</span><span>{{ g }}</span>
+            </div>
+          </div>
+          <div v-else class="mt-1 text-ok">{{ t("jd.semClean") }}</div>
+        </div>
+      </Card>
+      <!-- 调度面：亲和 / 污点 / 优先级 / PVC。以前这些字段平台完全碰不到 -->
+      <Card :title="t('jd.sched.title')" :hint="t('jd.sched.hint')">
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            class="rounded-lg border border-line bg-surface-2 px-2.5 py-1 hover:bg-hover"
+            @click="toggleScheduling"
+          >
+            {{ schedOpen ? t("common.collapse") : t("jd.sched.open") }}
+          </button>
+          <template v-if="schedOpen">
+            <select
+              v-model="schedTarget"
+              class="rounded-lg border border-line bg-surface-2 px-2 py-1"
+              @change="loadScheduling"
+            >
+              <option value="taskManager">taskManager</option>
+              <option value="jobManager">jobManager</option>
+              <option value="base">base（两层都继承）</option>
+            </select>
+            <button
+              class="rounded-lg border border-line bg-surface-2 px-2.5 py-1 hover:bg-hover"
+              @click="applyRecommended('taskManager')"
+            >
+              {{ t("jd.sched.recTm") }}
+            </button>
+            <button
+              class="rounded-lg border border-line bg-surface-2 px-2.5 py-1 hover:bg-hover"
+              @click="applyRecommended('jobManager')"
+            >
+              {{ t("jd.sched.recJm") }}
+            </button>
+            <button
+              :disabled="schedBusy || readonly"
+              class="rounded-lg border border-primary/60 bg-primary/10 px-2.5 py-1 text-primary hover:bg-primary/20 disabled:opacity-50"
+              @click="saveScheduling"
+            >
+              {{ schedBusy ? t("common.saving") : t("jd.sched.apply") }}
+            </button>
+          </template>
+        </div>
+        <textarea
+          v-if="schedOpen"
+          v-model="schedJson"
+          spellcheck="false"
+          rows="10"
+          class="mt-2 w-full rounded-lg border border-line bg-surface-2 p-2 font-mono text-3xs text-fg-1"
+        ></textarea>
+        <p v-if="schedOpen" class="mt-1 text-3xs text-fg-2">{{ t("jd.sched.allow") }}</p>
+      </Card>
       <Card :title="t('jd.lifecycleTitle')" :hint="t('jd.lifecycleHint')">
         <div class="flex flex-wrap gap-2 text-xs">
           <button
@@ -1384,13 +1644,17 @@ watch(yamlRedacted, async (redacted) => {
         {{ bpBusy ? t("jd.bp.sampling") : t("jd.bp.start") }}
       </button>
       <button
-        class="rounded-lg border border-line bg-surface-3 px-2.5 py-1 hover:bg-hover"
+        :disabled="!featAvailable('async_profiler')"
+        :title="featReason('async_profiler')"
+        class="rounded-lg border border-line bg-surface-3 px-2.5 py-1 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
         @click="openFlamegraph"
       >
         {{ t("jd.flame") }}
       </button>
       <button
-        class="rounded-lg border border-line bg-surface-2 px-2.5 py-1 hover:bg-hover"
+        :disabled="!featAvailable('async_profiler')"
+        :title="featReason('async_profiler')"
+        class="rounded-lg border border-line bg-surface-2 px-2.5 py-1 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
         @click="runProfile"
       >
         async-profiler
@@ -1398,6 +1662,9 @@ watch(yamlRedacted, async (redacted) => {
       <span class="text-fg-2">{{ t("jd.cacheNote") }}</span>
     </div>
 
+        <!-- 漂移 / 拓扑：已抽成组件（7.10 前端拆分），详情页只负责布局 -->
+    <JobDriftCard :cluster="p.cluster" :ns="p.ns" :name="p.name" :active="tab === 'metrics'" />
+    <JobTopologyCard :cluster="p.cluster" :ns="p.ns" :name="p.name" :active="tab === 'metrics'" />
     <Card
       :title="t('jd.liveMetrics')"
       :hint="t('jd.liveSource', { src: String(mv.source ?? '—'), at: String(mv.sampledAt ?? '') })"

@@ -105,6 +105,16 @@ pub async fn create(
     }
     let cluster_id = body.cluster.clone().unwrap_or_else(|| "local".into());
     let ns = body.namespace.clone().unwrap_or_else(|| "flink".into());
+    // 命名空间白名单：路径上没有 ns（在 body 里），rbac 的路径解析看不到它 ——
+    // 曾经 team-a 的 operator 可以直接往 team-b 提交 SessionJob（含任意 jarURI）。
+    if let Some(p) = st.principal(&headers).await {
+        if !p.ns_ok(&ns) {
+            return Err(ApiError(Error::Forbidden(format!(
+                "{} 无权在命名空间 {ns} 创建 SessionJob",
+                p.user
+            ))));
+        }
+    }
     // SessionJob 也是往集群里塞作业（可指定任意 jarURI），与提交作业同等对待
     crate::mcp_guard::gate(
         &st,

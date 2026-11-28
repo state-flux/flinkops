@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import { confirmDialog } from "../lib/confirm";
 import { computed, ref, watchEffect } from "vue";
 import { useQuery } from "@tanstack/vue-query";
@@ -19,6 +19,7 @@ const SECTIONS = computed(() => [
   { key: "s-defaults", label: t("set.card.defaults") },
   { key: "s-operator", label: t("set.card.operator") },
   { key: "s-db", label: t("set.card.db") },
+  { key: "s-cost", label: t("set.card.cost") },
   { key: "s-storage", label: t("set.card.state") },
   { key: "s-notify", label: t("set.card.notify") },
   { key: "s-security", label: t("set.card.security") },
@@ -119,6 +120,11 @@ const cfgForm = ref({
   promUrl: "",
   runnerJar: "",
   runnerStyle: "sql-file",
+  // 成本单价（成本页的"口径"引用的就是这几个设置项）
+  priceCpu: 100,
+  priceMem: 20,
+  priceStorage: 0,
+  priceCurrency: "¥",
 });
 const cfgLoaded = ref(false);
 watchEffect(() => {
@@ -130,6 +136,10 @@ watchEffect(() => {
       promUrl: e.prometheus_url ?? "",
       runnerJar: e.sql_runner_jar ?? "",
       runnerStyle: e.sql_runner_args_style === "inline" ? "inline" : "sql-file",
+      priceCpu: Number(e.price_cpu_core_month ?? 100),
+      priceMem: Number(e.price_mem_gib_month ?? 20),
+      priceStorage: Number(e.price_storage_gb_month ?? 0),
+      priceCurrency: e.price_currency ?? "¥",
     };
     cfgLoaded.value = true;
   }
@@ -159,6 +169,10 @@ async function saveCfg() {
       prometheusUrl: cfgForm.value.promUrl,
       sqlRunnerJar: cfgForm.value.runnerJar.trim(),
       sqlRunnerArgsStyle: cfgForm.value.runnerStyle,
+      priceCpuCoreMonth: Number(cfgForm.value.priceCpu),
+      priceMemGibMonth: Number(cfgForm.value.priceMem),
+      priceStorageGbMonth: Number(cfgForm.value.priceStorage),
+      priceCurrency: cfgForm.value.priceCurrency,
     });
     notify(t("set.saved"), "ok", 6000);
     cfgLoaded.value = false;
@@ -592,6 +606,67 @@ function go(key: string) {
       </div>
 
       <!-- 通知 -->
+      <!-- 成本单价：/cost 页的"口径"文字引用的就是这几项 -->
+      <div id="s-cost">
+        <Card :title="t('set.cost.title')" :hint="t('set.cost.hint')">
+          <div
+            class="grid gap-3"
+            style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr))"
+          >
+            <label class="flex flex-col gap-1 text-xs">
+              <span class="text-fg-2">{{ t("set.cost.cpu") }}</span>
+              <input
+                v-model.number="cfgForm.priceCpu"
+                type="number"
+                min="0"
+                step="1"
+                class="rounded-lg border border-line bg-surface-2 px-2 py-1"
+              />
+            </label>
+            <label class="flex flex-col gap-1 text-xs">
+              <span class="text-fg-2">{{ t("set.cost.mem") }}</span>
+              <input
+                v-model.number="cfgForm.priceMem"
+                type="number"
+                min="0"
+                step="1"
+                class="rounded-lg border border-line bg-surface-2 px-2 py-1"
+              />
+            </label>
+            <label class="flex flex-col gap-1 text-xs">
+              <span class="text-fg-2">{{ t("set.cost.storage") }}</span>
+              <input
+                v-model.number="cfgForm.priceStorage"
+                type="number"
+                min="0"
+                step="0.01"
+                class="rounded-lg border border-line bg-surface-2 px-2 py-1"
+              />
+            </label>
+            <label class="flex flex-col gap-1 text-xs">
+              <span class="text-fg-2">{{ t("set.cost.currency") }}</span>
+              <input
+                v-model="cfgForm.priceCurrency"
+                maxlength="8"
+                class="rounded-lg border border-line bg-surface-2 px-2 py-1"
+              />
+            </label>
+          </div>
+          <div class="mt-3 flex items-center gap-2">
+            <button
+              class="rounded-lg border border-primary/60 bg-primary/10 px-2.5 py-1 text-xs text-primary hover:bg-primary/20"
+              @click="saveCfg"
+            >
+              {{ t("common.save") }}
+            </button>
+            <RouterLink to="/cost" class="text-xs text-fg-2 hover:text-primary">{{
+              t("set.cost.toCost")
+            }}</RouterLink>
+          </div>
+          <p class="mt-2 text-3xs text-fg-2">{{ t("set.cost.note") }}</p>
+        </Card>
+      </div>
+
       <div id="s-notify">
         <Card :title="t('set.notify.title')" :hint="t('set.notify.hint')">
           <p class="text-xs leading-relaxed text-fg-2">

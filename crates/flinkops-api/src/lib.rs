@@ -9,13 +9,16 @@
 //! ```
 //!
 //! 新增接口请按 docs/api-spec.md 的「新增接口五步」来，保持结构一致。
+pub mod approval;
 pub mod config;
 pub mod error;
 pub mod extract;
 pub mod mcp_guard;
+pub mod notify;
 pub mod routes;
 pub mod state;
 pub mod totp;
+pub mod zipstore;
 
 pub use config::Config;
 pub use state::AppState;

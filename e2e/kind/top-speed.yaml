@@ -1,0 +1,44 @@
+# E2E 用的最小作业：有状态算子 + checkpoint + savepoint 目录，
+# 这样健康判定、checkpoint 时间线、拓扑、漂移、成本都有真实数据可看。
+#
+# 用 localhost jar 不方便（kind 里没有现成 jar），所以直接用 Flink 镜像自带的
+# TopSpeed 示例（flink 发行版内置 examples/streaming/TopSpeedWindowing.jar）。
+apiVersion: flink.apache.org/v1beta1
+kind: FlinkDeployment
+metadata:
+  name: topspeed
+  namespace: flink
+spec:
+  image: flink:1.19.1
+  flinkVersion: v1_19
+  serviceAccount: flink
+  flinkConfiguration:
+    taskmanager.numberOfTaskSlots: "2"
+    state.checkpoints.dir: file:///opt/flink/checkpoints
+    state.savepoints.dir: file:///opt/flink/savepoints
+    state.backend.type: hashmap
+    execution.checkpointing.interval: 30s
+    execution.checkpointing.timeout: 10min
+    restart-strategy.type: fixed-delay
+    kubernetes.rest-service.exposed.type: NodePort
+  podTemplate:
+    spec:
+      containers:
+        - name: flink-main-container
+          volumeMounts:
+            - { name: ckpt, mountPath: /opt/flink/checkpoints }
+            - { name: sp, mountPath: /opt/flink/savepoints }
+      volumes:
+        - { name: ckpt, emptyDir: {} }
+        - { name: sp, emptyDir: {} }
+  jobManager:
+    resource: { cpu: 1, memory: "1024m" }
+  taskManager:
+    resource: { cpu: 1, memory: "1024m" }
+  job:
+    jarURI: local:///opt/flink/examples/streaming/TopSpeedWindowing.jar
+    entryClass: org.apache.flink.streaming.examples.windowing.TopSpeedWindowing
+    args: ["--parallelism", "2"]
+    parallelism: 2
+    upgradeMode: savepoint
+    state: running

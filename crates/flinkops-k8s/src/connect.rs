@@ -14,6 +14,7 @@ impl Cluster {
             readonly,
             in_cluster: true,
             api_host: None,
+            throttle: std::sync::Arc::new(crate::throttle::Throttle::standard()),
         })
     }
 
@@ -39,6 +40,7 @@ impl Cluster {
             readonly,
             in_cluster: false,
             api_host,
+            throttle: std::sync::Arc::new(crate::throttle::Throttle::standard()),
         })
     }
 
@@ -67,6 +69,7 @@ impl Cluster {
             readonly,
             in_cluster: false,
             api_host,
+            throttle: std::sync::Arc::new(crate::throttle::Throttle::standard()),
         })
     }
 

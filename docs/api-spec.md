@@ -70,6 +70,16 @@ Bearer Token（MCP）不受影响。
 往往是唯一通路，此时提示"改 ClusterIP 走反代"不成立。传了 `cluster` 才会用到该判断，
 未传按"未知"处理（保守提示）。
 
+**配置键的上游对照**（`docs` 里没有的键，靠这张表判）：
+
+| 规则 | 级别 | 触发条件 | 为什么需要 |
+|---|---|---|---|
+| `OPERATOR_KEY_UNKNOWN` | warn | `kubernetes.operator.*` 不在 operator 源码的键表里（含弃用别名） | operator 对未知键**静默忽略**，配错=没配 |
+| `CONFIG_KEY_LIKELY_TYPO` | warn | `execution.checkpointing.*` / `state.*` 与已知键高度相似（公共前缀 ≥12 且 ≥ 较长者 90%） | 同上；但只报"疑似拼错"，合法的未建模键不报 |
+
+键表由 `scripts/upstream/` 从 operator 源码生成（85 条 `kubernetes.operator.*` +
+17 条 Flink 选项引用），见 `scripts/upstream/README.md`。
+
 ### POST /api/jobs/{cluster}/{ns}/{name}/image
 
 `{ "image": "repo/app:tag", "upgradeMode": "savepoint|last-state|stateless" }`
@@ -459,25 +469,273 @@ pub async fn foo(
 | POST | `/api/jobs` | 提交 FlinkDeployment；`?cluster=&dryRun=true` |
 | POST | `/api/jobs/sync` | 全量同步（含孤儿索引清理） |
 | GET | `/api/jobs/{c}/{ns}/{n}` | 详情 |
-| DELETE | `/api/jobs/{c}/{ns}/{n}` | 删除作业 |
+| DELETE | `/api/jobs/{c}/{ns}/{n}` | 删除作业；`?force=true` 越过状态守卫（见 §8.4） |
 | GET | `…/metrics` | REST 实时指标（`?ids=`） |
 | GET | `…/log` | JM 日志（`?kind=main\|stdout`） |
 | GET | `…/yaml` | CRD 原文 YAML |
 | GET | `…/events` | K8s 事件（fieldSelector 过滤） |
 | GET | `…/exceptions` | Flink 根因异常 |
-| GET | `…/backpressure` | 顶点背压（`?vertex=`，30–60s 一次） |
+| GET | `…/backpressure` | 背压：默认遍历**全部顶点**（`{vertices[],worst,saturatedRatio,skewRatio}`），`?vertex=` 退化为单顶点原始响应 |
+| GET | `…/health` | 流语义健康报告（`{level,score,reasons[],degraded?}`），含背压/倾斜采样，缓存 60s |
+| GET | `…/checkpoints` | checkpoint 时间线（`?limit=`，默认 50）：计数 + 连续失败 + 逐条失败**归因** |
 | GET | `…/flamegraph` | 顶点火焰图 Traces JSON（`?type=FULL\|ON_CPU\|OFF_CPU`） |
 | POST | `…/profile` | async-profiler（Flink 1.18+） |
 | POST | `…/state` | `{running:bool}` 启停 |
 | POST | `…/restart` | bump `restartNonce` |
 | POST | `…/savepoint` | 创建 FlinkStateSnapshot（`{path?}`） |
 | POST | `…/restore` | 从 savepoint 恢复（`{path?}`）；**挂起→写路径→启动**，返回 `confirmed` |
-| POST | `…/cancel` | 取消（不保留状态）：`upgradeMode=stateless` + `state=suspended` |
-| POST | `…/rollback` | 回滚镜像（`{image?}`，留空取审计里的上一个镜像） |
+| POST | `…/cancel` | 取消（不保留状态）：`upgradeMode=stateless` + `state=suspended`；`?force=true` 越过状态守卫 |
+| POST | `…/rollback` | 回滚镜像（`{image?}`，留空取 `flinkops_job_revisions` 里的上一个镜像） |
 | POST | `…/scale` | `{parallelism?, taskManagerReplicas?}` |
-| POST | `…/image` | `{image, upgradeMode}` 滚动升级 |
+| POST | `…/image` | `{image, upgradeMode}` 滚动升级（**裸写 CRD**，不预检、不等待；优先用下面的 `/upgrade`），返回 `revision` |
+| POST | `…/upgrade` | 编排式升级：预检 → savepoint → 切换 → 验证 → 失败自动回滚（长请求，见 §8.6） |
 | POST | `…/ingress` | `{host, className?}` 创建域名直连 |
-| POST | `…/autoscaler` | `{enabled}` 开关 autoscaler |
+| POST | `…/autoscaler` | `{enabled, …}` 开关与调参（16 个官方键，含 quota / vertex 排除） |
+| GET | `…/autoscaler` | 读当前生效的 `job.autoscaler.*` + 体检（拼错的键、缺配额） |
+| GET | `…/scheduling` | 三层 podTemplate 的调度视图（env 只露 `{name, from}`）+ 推荐模板 |
+| PUT | `…/scheduling` | `{target, patch}` 白名单写入（见 §8.10） |
+
+### 8.4 变更管控：审批与状态守卫
+
+两条**独立**的闸门，都可能在写操作前返回 409：
+
+1. **审批**（`409 {"code":"conflict","message":"approval_required:<id>"}`）——
+   删除 / 取消 / 回滚 / 恢复 / 换镜像 / 大幅扩缩容（翻倍或腰斩）需要二次确认。
+   前端把它翻译成"该操作需要审批（单号 …）"；到「MCP 与审批」批准后，
+   **重放同一个请求**即生效（动作 + 参数哈希 + 目标必须完全一致，一次有效，TTL 5 分钟）。
+   脚本也可以带 `X-FlinkOps-Approval: <token>`（MCP 与 Web 通用）。
+2. **状态守卫**（`409 {"code":"conflict","message":"state_loss_risk:<原因>"}`）——
+   非 `stateless` 且没有"新鲜"的 savepoint（`FLINKOPS_SAVEPOINT_FRESH_HOURS`，默认 24h）
+   时，删除 / 取消会丢状态。加 `?force=true` 明确承担后才执行，拒绝与强制都会进审计。
+
+MCP Bearer 请求走 `mcp_guard` 的 scope + 资源范围 + 审批，不经过第 1 条，避免同一个动作
+被要求批两次。`FLINKOPS_APPROVAL=off` 可关闭审批闸门（状态守卫仍然生效）。
+
+### 8.5 作业变更版本
+
+每次成功的 `upgrade / rollback / restore / scale / cancel / delete` 都写一行
+`flinkops_job_revisions`（`cluster, ns, name, rev, action, image, upgrade_mode, parallelism,
+tm_replicas, spec_hash, diff_json, actor, result`），`rev` 按作业递增。
+回滚只认这张表里的 `result=ok` 记录——不再解析审计自由文本。
+
+### 8.6 编排式升级（`POST …/upgrade`）
+
+请求：
+
+```json
+{ "image": "repo/flink:1.19.1-3", "upgradeMode": "savepoint",
+  "savepointTimeoutSecs": 300, "readyTimeoutSecs": 600, "autoRollback": true }
+```
+
+流程（每段都进响应的 `phases[]`）：
+
+| 段 | 做什么 | 失败处理 |
+|---|---|---|
+| `preflight` | 镜像确实变了、当前不在升级中、作业在运行、savepoint/checkpoint 目录已配、last-state 还有 HA 与"新鲜 checkpoint" | 硬失败 → `400`，**不碰集群**；软失败进 `warnings` |
+| `savepoint` | savepoint 模式先建 `FlinkStateSnapshot` 并等 `COMPLETED`（`savepointTimeoutSecs`） | 超时/失败 → 中止，镜像保持原样 |
+| `switch` | CAS 写 `spec.image` + `spec.job.upgradeMode` | 冲突 → 返回 409 |
+| `verify` | 等 `lifecycleState=STABLE`、`observedGeneration ≥ generation`、且能打出新 checkpoint（120s） | 失败 → 进回滚 |
+| `rollback` | `autoRollback=true`（默认）时写回升级前镜像，并记 `result=error` 的 revision | 回滚本身失败会如实返回 |
+
+> 这是**长请求**：savepoint + 等 STABLE 通常 1–10 分钟。前端必须把超时放宽
+> （`apps/web/src/api/client.ts` 里给的是 20 分钟），不要用默认 15s。
+
+### 8.7 健康报告（`GET …/health`）
+
+```json
+{ "level": "red", "score": 65, "evaluatedAt": "2026-11-28T12:00:00Z",
+  "reasons": [ { "code": "CKPT_STALE", "severity": "critical",
+                 "message": "已经 31m 没有成功的 checkpoint（阈值 3m）", "observed": 1860 } ],
+  "degraded": null }
+```
+
+原因码：`NOT_RUNNING` / `CKPT_FAILING` / `CKPT_STALE` / `RESTART_LOOP` /
+`BACKPRESSURE_SATURATED` / `DATA_SKEW` / `WM_STALLED` / `SLOTS_SHORT` / `METRICS_UNAVAILABLE`。
+`METRICS_UNAVAILABLE` 只说明"看不见"，**不降级也不扣分**——不可观测不等于不健康。
+详情接口的 `healthReport` 是同一套判定的轻量版（不采背压与倾斜，避免详情页变慢）。
+
+### 8.8 版本兼容矩阵（`GET /api/compat?cluster=&flink=`）
+
+回答"在这个集群、这个 Flink 版本下，平台的哪些入口真的能用"。**单一事实源**：
+前端按 `features[].available` 灰化入口，后端按同一张表决定给不给入口。
+
+```json
+{ "flinkVersion": "v1_16", "flinkMinor": 16,
+  "features": [
+    { "id": "sql_gateway", "label": "SQL 工作台（SQL Gateway）", "available": true },
+    { "id": "async_profiler", "label": "火焰图 / async-profiler", "available": false,
+      "reason": "需要 Flink 1.18+（当前 1.16）；顶点火焰图与 async-profiler 端点从 Flink 1.18 起提供" }
+  ],
+  "crds": ["flinkdeployments", "flinkstatesnapshots"],
+  "operator": { "found": true, "items": [ … ] },
+  "table": [ { "id": "sql_gateway", "minFlinkMinor": 16, "requiresKind": null, "note": "…" } ] }
+```
+
+判定口径：
+
+| 类别 | 依据 | 为什么 |
+|---|---|---|
+| Flink 版本门槛（`sql_gateway` ≥1.16、`async_profiler` ≥1.18、`watermark_alignment` ≥1.16、`unaligned_checkpoints` ≥1.11） | Flink 发布说明 | 有明确出处，写死不会错 |
+| CRD 类（`snapshot_crd` / `blue_green_crd` / `session_job_crd`） | 集群里**实际存在**的 CRD（`supported_kinds`，缓存 10 分钟） | 比猜 operator 版本号可靠；猜错会让用户点按钮拿 404 |
+| operator 版本 | 只展示（镜像 / 副本），**不参与门禁** | 各版本引入时间对不上，误判代价更大 |
+
+`/api/jobs/{c}/{ns}/{n}` 的详情响应里也有 `features`（按该作业的 `flinkVersion` 求值）与
+`semantics`（语义体检，见下），前端用它们灰化「火焰图」等按钮、显示语义卡片。
+
+### 8.9 语义体检（详情响应的 `semantics`）
+
+从 `flinkConfiguration` 推导（纯配置，不需要 REST）：
+
+```json
+{ "checkpointing": "EXACTLY_ONCE（端到端仍取决于 sink）",
+  "checkpointIntervalSecs": 60, "maxRpoSecs": 120,
+  "upgradeMode": "last-state", "restorePoint": "最近一次成功 checkpoint / savepoint",
+  "notes": ["最坏丢数据约 120s（一个 checkpoint 窗口的量，对齐慢时可能是两倍）"],
+  "gaps": ["upgradeMode=last-state 但没有 high-availability.type：语义会退回最近 checkpoint"] }
+```
+
+`gaps` 不是"配置非法"，而是"人会误判语义"的缺口：以为开了 checkpoint 却没配目录、
+AT_LEAST_ONCE 但下游不幂等、timeout ≥ interval、restart-strategy=none 等。
+
+### 8.10 调度面（`GET|PUT …/scheduling`）
+
+`target` = `base` / `jobManager` / `taskManager`（operator 的合并顺序是 base ← jm ← tm）。
+`patch` 只接受白名单字段，其余**连同字段路径一起拒绝**（不静默丢弃）：
+
+```
+affinity / tolerations / nodeSelector / priorityClassName / topologySpreadConstraints /
+imagePullSecrets / volumes / containers(仅 name·resources·env·volumeMounts) / initContainers(同) /
+securityContext / schedulerName / hostNetwork / terminationGracePeriodSeconds
+```
+
+`env` **只接受 `valueFrom`**（`secretKeyRef` / `configMapKeyRef` / `fieldRef`），
+明文 `value` 直接 400 —— 这正是以前"整段屏蔽 podTemplate"的根因：
+屏蔽解决的是泄露，但代价是用户只能回 kubectl；拒绝明文才是正解。
+
+`GET` 额外返回 `recommended.{jobManager,taskManager}`：TM 反亲和（同作业 TM 别挤一台）
+与 JM 高优先级（抢占式回收时 JM 先死 = 整个作业重启）。写入会记 revision，但不进审批
+（可逆的 spec 编辑，走审批只会让日常调度调整被卡住）。
+
+---
+
+## 9. 治理接口（成本 / 配额 / 拓扑 / 漂移 / 诊断包）
+
+### 9.1 成本（`GET /api/cost`）
+
+按 **K8s request** 计费（不是实际用量），730 小时/月。单价来源优先级：
+`?cpuCoreMonth=&memGibMonth=&currency=` > 设置项 `price_cpu_core_month` / `price_mem_gib_month` /
+`price_currency` > 内置占位值（100 / 20 / ¥）。
+
+```json
+{ "totalMonthly": 12840.5, "totalCpuCores": 96, "totalMemGib": 320,
+  "overprovisionMonthly": 2100.0, "billedJobs": 47, "overprovisionJobs": 31,
+  "byCluster": { "prod": 12840.5 },
+  "byNamespace": { "prod/flink": 12840.5 },
+  "topJobs": [[{ "name": "orders", … }, 3200.0]],
+  "idleJobs": [{ "name": "paused", "state": "SUSPENDED", … }],
+  "price": { "cpuCoreMonth": 100, "memGibMonth": 20, "currency": "¥" },
+  "hoursPerMonth": 730 }
+```
+
+- `overprovisionMonthly` = Σ 成本 × (1 − 已用槽位/总槽位)：**这是能省下来的部分**；
+  `overprovisionJobs / billedJobs` 是**覆盖率**——没有槽位数据的作业（没打开过详情、
+  且索引里没有并行度）不计入分母，前端据此显示"按 N/M 个作业估算"，
+  否则"超配 ¥0"会被读成"没有浪费"；
+- `idleJobs` = 没在跑（不计费）或一个槽位都没占上（仍计费，提示回收）；
+- **口径写在响应与页面上**：报表最怕"数字对了但没人知道怎么算的"。
+
+### 9.2 命名空间配额（`GET|POST /api/namespaces/{c}/{ns}/quota`）
+
+按该命名空间内作业的 request 汇总，留 20% 余量（`?headroomPercent=`），产出
+`ResourceQuota` + `LimitRange` 两个对象。**默认 `dryRun=true` 只算不写**；
+`POST`（带 CSRF）才真正 server-side apply，并记 `namespace.quota` 审计。
+
+### 9.3 拓扑（`GET /api/jobs/{c}/{ns}/{n}/topology`）
+
+数据源是 `/jobs/:id/plan`。**真机（Flink 1.15）的响应是嵌套的**：`{"plan":{"nodes":[…]}}`，
+且顶层 `edges` 为空——边要从 `nodes[].inputs[]` 还原，否则图永远是空的。
+
+```json
+{ "jobId": "…", "type": "STREAMING",
+  "vertices": [{ "id": "cbc3…", "name": "Source: x -> Map", "parallelism": 24,
+                 "recordsInPerSecond": 53.1, "recordsOutPerSecond": 53.0 }],
+  "edges": [{ "from": "cbc3…", "to": "5642…", "shipStrategy": "HASH", "exchange": "pipelined_bounded" }],
+  "note": "" }
+```
+
+60s 缓存；每顶点两条指标（一次 subtask 聚合请求）。
+
+### 9.4 漂移（`GET /api/jobs/{c}/{ns}/{n}/drift`）
+
+比对**当前 spec** 与 operator 记录的 `status.reconciliationStatus.lastReconciledSpec`：
+
+```json
+{ "drifted": true, "fields": [{ "path": "taskManager.replicas", "before": "4", "after": "2" }],
+  "currentDigest": "…", "reconciledDigest": "…", "note": "" }
+```
+
+- `drifted: null` = **无法判定**（老 operator 不写 lastReconciledSpec / 解析失败），
+  不能当成"无漂移"；
+- 忽略易变字段：`restartNonce`、`savepointTriggerNonce`、`checkpointTriggerNonce`、
+  `savepointRedeployNonce`、`autoscalerResetNonce`（这些是平台/operator 自己改的）。
+
+### 9.5 诊断包（`GET /api/admin/diagnostic/package?cluster=&namespace=&name=`）
+
+返回 `application/zip`（仅 admin），内含：`meta/build.json`、`cluster/clusters.json`、
+`cluster/jobs-index.json`、`job/<name>/{crd,events,exceptions,checkpoints,metrics,jm-main.log,jm-stdout.log}`、
+`audit/audit.json`、`platform/settings.json`（令牌类字段打码）。
+
+**每块独立 try**：某块拿不到只写一个 `*.error.txt`，不让整包失败——JM 挂掉恰恰最需要
+CRD / 事件 / 审计这些不依赖 JM 的证据。
+
+---
+
+## 10. 角色与动作（动作级 RBAC）
+
+| 角色 | 可做 |
+|---|---|
+| `viewer` | 只读 |
+| `operator` | + 日常运维：启停、重启、savepoint、扩容、恢复、调度、autoscaler |
+| `releaser` | + 发布：换镜像、升级、回滚 |
+| `admin` | + 删除作业/快照、平台设置、配额下发、集群与账号 |
+
+映射在中间件里（`routes/middleware/rbac.rs::required_action`），新增写端点只要落进映射就自动受控：
+
+| 请求 | 动作 |
+|---|---|
+| `DELETE /api/jobs/…`、`DELETE /api/snapshots/…` | Destroy（仅 admin） |
+| `POST …/image`、`…/upgrade`、`…/rollback` | Release（releaser / admin） |
+| 其余 `/api/jobs/…` 写 | Operate（operator / releaser / admin） |
+| `/api/namespaces/…/quota`、`/api/clusters`、`/api/users`、`/api/tokens`、`/api/settings`、`/api/admin` | Admin |
+
+越权返回 `403`，message 里写明"需要哪个动作、当前是什么角色"。
+
+### 10.1 恢复语义（`POST …/restore`）
+
+请求体新增 `allowNonRestoredState`（默认 **false**）：
+
+```json
+{ "path": "hdfs://…/savepoint-1/", "allowNonRestoredState": false }
+```
+
+默认 false 的理由：默默允许会让"改了作业逻辑后恢复"看起来成功，实际丢掉了那部分 keyed state
+（累计值/去重集合），事后极难发现。打开时响应里的 `warnings` 会明确写出后果，
+并在审计 detail 里留痕。
+
+---
+
+## 11. 告警接收与出站通知
+
+- `POST /api/alerts/ingest` —— Alertmanager v4 webhook 接收端。
+  鉴权用共享令牌 `X-FlinkOps-Alert-Token`，令牌来自设置页 `alert_ingest_token`
+  或环境变量 `FLINKOPS_ALERT_TOKEN`；**两者都为空时返回 403 并提示怎么配**
+  （无鉴权的公网 webhook 等于给任何人一个往告警列表写东西的口子）。
+  该路径不走会话与 CSRF（Alertmanager 没有平台会话）。
+- 事件按 `fingerprint` 去重（无 fingerprint 时用 labels 的稳定哈希推导），
+  `status=resolved` 会把对应 OPEN 关掉。
+- 出站：新开一条 OPEN 时 POST 到 `notify_webhook_url`（设置页或 `FLINKOPS_NOTIFY_WEBHOOK`），
+  按 `notify_min_severity`（默认 `warn`）过滤；推失败只记 warn——通知是旁路，
+  它挂了不能让告警采集跟着挂。
 
 ### 8.3 会话集群 / 快照 / 模板
 
@@ -660,3 +918,60 @@ MCP 侧错误码在 `mcp-spec.md §8`（`invalid_token` / `denied` / `approval_r
 | GET | `/readyz` |
 
 `ANY` 表示同一路径的多个方法都挂到了同一个 handler（多为只读反代）。
+
+---
+
+## 12. 生命周期治理（模板档位 / 空闲回收 / SLO / 事件链）与 SSO
+
+### 12.1 模板档位
+
+- `GET /api/tiers` → 四档（S/M/L/XL），每档带 `spec` 片段（`jobManager`/`taskManager`/
+  `flinkConfiguration.taskmanager.numberOfTaskSlots`/`job.parallelism`）。
+- `GET /api/tiers/detect?parallelism=&slotsTotal=` → 反查档位（对不上返回 `null`，不强猜）。
+
+**硬约束**：`parallelism = taskManager.replicas × slotsPerTm`。四档单调递增（有单测）。
+
+### 12.2 空闲回收
+
+- `GET /api/reclaim?parallelism=<days>` → 预览。默认 `dryRun=true`，只出清单。
+  响应含 `count / monthlySaving / items[{name,namespace,state,idleDays,monthlyCost,reason,suggestion}]`。
+- `POST /api/reclaim/apply {targets:[], apply:false}` → `apply=false` 仅预演；
+  `apply=true` 需 admin + 审批（动作 `reclaim.apply`），**只挂起**（`suggestion=suspend`），
+  `delete` 建议永远留给人。
+
+判据：非 RUNNING，或 RUNNING 但 `slots_used=0`；且"最后活跃"（`updatedAt` → `startedAt`）
+距今 ≥ 阈值。**没有时间基准的作业不会被判为空闲**。
+
+### 12.3 SLO
+
+`GET /api/jobs/{c}/{ns}/{n}/slo?hours=24&target=0.99`
+
+```json
+{ "sli": { "checkpointSuccess": 0.997, "completed": 1438, "failed": 4, "lastSuccessAgeSecs": 42, "intervalSecs": 60 },
+  "slo": { "checkpointSuccessTarget": 0.99, "attained": true, "errorBudgetRemaining": 0.72, "burnRate": 0.28 },
+  "burnAlert": "ok",
+  "findings": [{ "code": "RESTARTS", "message": "累计重启 15 次…" }] }
+```
+
+只覆盖 checkpoint 维度（平台能观测的部分）；业务可用性/数据延迟需要业务侧 SLI。
+`burnAlert`：`burnRate ≥ 14.4` = critical，`≥ 6` = warn。
+
+### 12.4 事件因果链
+
+`GET /api/jobs/{c}/{ns}/{n}/timeline?hours=24` → `{items:[{ts,source,kind,message,severity}], links:[…]}`。
+`source` ∈ `k8s-event` / `platform` / `revision` / `approval`。
+`links` 是"操作后 5 分钟内出现的事件"的配对，**只是线索**（响应 note 里写明）。
+
+### 12.5 SSO（OIDC）
+
+- `GET /api/auth/oidc/start` → 302 到 IdP（`state` 一次性、`code_challenge_method=S256`、`nonce`）。
+- `GET /api/auth/oidc/callback?code=&state=` → 校验 state → 换 token（PKCE）→
+  校验 `id_token` 的 `iss/aud/exp/nonce`（**仅用于否决**）→ 以 `userinfo` 为身份来源 →
+  JIT 建用户（角色走白名单映射）→ 建会话 → 302 `/`。
+
+环境变量：`FLINKOPS_OIDC_ISSUER` / `_CLIENT_ID` / `_CLIENT_SECRET` / `_REDIRECT_URI` /
+`_SCOPES` / `_ROLE_CLAIM`（默认 `roles`）/ `_ROLE_MAP`（`idp-group=platform-role,...`）/
+`_DEFAULT_ROLE`（默认 `viewer`）/ `_EMAIL_DOMAINS`。未配置时返回 **400 + 需要配哪些变量**。
+
+> 未启用：本仓库无 RS256 依赖，故身份以 userinfo 为准（与 introspection 客户端等价，
+> 安全性建立在到 issuer 的 TLS 上）。要本地验签时只替换 `sso::verify_id_token_claims`。

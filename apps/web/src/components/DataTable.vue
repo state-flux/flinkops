@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { t } from "../lib/i18n";
+import { sortRows } from "../lib/sort";
 
 export type Column = {
   key: string;
@@ -9,6 +10,14 @@ export type Column = {
   width?: string;
   /** 默认 true；设为 false 关闭该列排序 */
   sortable?: boolean;
+  /**
+   * 排序用的**原始值**（默认取 `row[key]`）。
+   *
+   * 显示值经常是格式化后的字符串（`392.8d` / `1.0K`），直接按字符串排是错的：
+   * `1.9d` 会排到 `2.0h` 前面。给列配一个返回数值的 `sortValue` 即可。
+   * 返回 `null` / `NaN` 表示"没有值"，会被排到最后（升序降序都一样）。
+   */
+  sortValue?: (row: Record<string, unknown>) => string | number | boolean | null | undefined;
 };
 
 const props = withDefaults(
@@ -123,14 +132,12 @@ const sorted = computed(() => {
   if (!sortKeyModel.value) return props.rows;
   const k = sortKeyModel.value;
   const dir = sortDirModel.value;
-  return [...props.rows].sort((a, b) => {
-    const x = a[k];
-    const y = b[k];
-    if (typeof x === "number" && typeof y === "number") return (x - y) * dir;
-    const xs = String(x ?? "");
-    const ys = String(y ?? "");
-    return xs.localeCompare(ys, "zh-CN", { numeric: true }) * dir;
-  });
+  // 列上配了 sortValue 就用它取原始值（显示文本 ≠ 排序值）；
+  // 比较器本身保证全序 + 空值沉底 + 稳定，见 lib/sort.ts。
+  const col = props.columns.find((c) => c.key === k);
+  const get = (row: Record<string, unknown>) =>
+    col?.sortValue ? col.sortValue(row) : (row[k] as string | number | null | undefined);
+  return sortRows(props.rows, get, dir);
 });
 
 const totalPages = computed(() =>

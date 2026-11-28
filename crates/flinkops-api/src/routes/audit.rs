@@ -16,10 +16,23 @@ use crate::state::AppState;
 const DEFAULT_LIMIT: i64 = 200;
 
 fn csv_escape(v: &str) -> String {
-    if v.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", v.replace('"', "\"\""))
+    // CSV/公式注入：以 `= + - @ \t \r` 开头的单元格会被 Excel/Sheets 当公式执行。
+    // 审计里的 ip 列来自客户端可控的 X-Forwarded-For，导出后打开就是一次客户端 RCE 面。
+    let needs_formula_guard = v
+        .chars()
+        .next()
+        .map(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+        .unwrap_or(false);
+    let body = if needs_formula_guard {
+        // 前置单引号是 Excel 认可的"这是文本"写法，且不改变可读内容
+        format!("'{v}")
     } else {
         v.to_string()
+    };
+    if body.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", body.replace('"', "\"\""))
+    } else {
+        body
     }
 }
 

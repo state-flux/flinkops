@@ -7,6 +7,9 @@ image:
 
 imagePullSecrets: []
 
+# 单副本是**硬约束**：watcher / 告警求值 / 保留期清理 / MCP 限流都是进程内状态。
+# 多副本需要平台先支持选主（当前没有），模板里恒定 `strategy: Recreate`，
+# 且进程启动时会用数据库租约把自己挡在门外（见 FLINKOPS_INSTANCE_LEASE_TTL）。
 replicas: 1
 
 # 存储：sqlite（默认，零依赖）| postgres | mysql
@@ -14,9 +17,30 @@ store:
   type: sqlite
   size: 1Gi
   storageClass: ""          # k3s 常用 local-path
-  # 远程库时填 dsn（或用下面的 existingSecret）；sqlite 留空即可
-  dsn: ""
+  # 远程库的 DSN 只从 Secret 取（store.existingSecret 的 key `dsn`）。
+  # 刻意不在 values 里留明文 dsn 字段：它会进 helm release 的 values 快照。
   existingSecret: ""        # 含 key `dsn`
+
+# 高危变更审批：删除 / 取消 / 回滚 / 恢复 / 换镜像 / 大幅扩缩容
+# 批准后由发起人重放同一个请求即生效（动作+参数+目标必须一致，一次有效）。
+approval:
+  enabled: true
+  # true = 允许自己批自己（单账号安装下的默认，审计里会标 selfApproved）
+  # false = 真正的职责分离，需要另一个管理员点头
+  allowSelf: true
+
+# 单实例租约：持有着超过 ttlSeconds 不续期才允许被接管
+lease:
+  ttlSeconds: 30
+
+safety:
+  # 删除/取消前的"最近一次 savepoint 是否够新鲜"窗口（小时）：超过它就要求 ?force=true
+  savepointFreshHours: 24
+
+# PodDisruptionBudget：单副本下避免节点 drain 时平台被静默拿走
+pdb:
+  enabled: true
+  maxUnavailable: 1
 
 # 指标：none（只有 REST 实时）| prometheus（历史 + 聚合）
 metrics:
@@ -25,12 +49,33 @@ metrics:
 
 # 接入的 flink-operator 集群：id=incluster 或 id=/path/to/kubeconfig，逗号分隔
 # 只有 in-cluster（平台自己也在这个集群里）才能用 ClusterIP 访问作业 REST
+# 平台自身的 NetworkPolicy（默认开启）：不设时集群内任意 Pod 都能直连控制面。
+# 生产请按实际 Ingress controller 的 namespace/label 填 ingressFrom。
+networkPolicy:
+  enabled: true
+  # 入站来源（NetworkPolicyPeer 列表）。留空 = 只允许 ingress-nginx 命名空间
+  ingressFrom: []
+  # 出站到 apiserver：in-cluster 用 10.0.0.0/8 这类集群 CIDR；外部集群改成对应 IP
+  apiServerTo:
+    - ipBlock:
+        cidr: 10.0.0.0/8
+  apiServerPort: 0          # 0 = 只放 443；k3s/rancher 这类 6443 请填 6443
+  # 非 sqlite 时的数据库出口（留空跳过）
+  databaseTo: []
+  databasePort: 5432
+  # 其它需要的出口（如 Prometheus 抓取端、对象存储 CIDR）
+  extraEgress: []
 clusters: "local=incluster"
 readonly: false
 
 auth:
   adminUser: admin
-  adminPassword: changeme   # 生产请换成 Secret
+  # 不再提供默认密码。三种方式二选一：
+  #   1) existingSecret: 指向含 key `password` 的 Secret（推荐）
+  #   2) allowInlinePassword: true → 渲染时生成随机密码，输出在 NOTES 里（不进 values）
+  #   3) 开发环境想自己填：adminPassword 写死（不推荐，会进 helm release 快照）
+  adminPassword: ""
+  allowInlinePassword: false
   existingSecret: ""        # 含 key `password`
 
 audit:
@@ -40,7 +85,8 @@ audit:
 serviceAccount:
   create: true
   name: ""
-  automountServiceAccountToken: true
+  # 平台不需要向 Pod 注入 SA token（只用 kubeconfig/凭据），关闭以缩小被利用面
+  automountServiceAccountToken: false
 
 rbac:
   create: true

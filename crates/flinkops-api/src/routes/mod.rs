@@ -23,10 +23,15 @@ pub mod auth;
 pub mod catalogs;
 pub mod cluster_info;
 pub mod clusters;
+pub mod compat;
 pub mod deploy_templates;
 pub mod editor;
 pub mod export;
+pub mod governance;
+pub mod infra;
+pub mod insight;
 pub mod jobs;
+pub mod lifecycle;
 pub mod metrics;
 pub mod observability;
 pub mod profiles;
@@ -36,6 +41,7 @@ pub mod sessions;
 pub mod settings;
 pub mod snapshots;
 pub mod sql;
+pub mod sso;
 pub mod system;
 pub mod templates;
 pub mod tokens;
@@ -48,9 +54,14 @@ pub fn build(state: Arc<AppState>) -> Router {
         .route("/readyz", get(system::readyz))
         .route("/api/version", get(system::version))
         .route("/api/cluster-info", get(cluster_info::info))
+        // 版本兼容矩阵：哪些入口在当前 Flink 版本/CRD 下真的可用
+        .route("/api/compat", get(compat::get))
         // ---- 认证
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
+        // SSO（OIDC）：未配置时明确报错，不是 404
+        .route("/api/auth/oidc/start", get(sso::start))
+        .route("/api/auth/oidc/callback", get(sso::callback))
         .route("/api/me", get(auth::me))
         .route("/api/me/password", post(auth::change_password))
         .route("/api/me/2fa/setup", post(auth::totp_setup))
@@ -77,6 +88,13 @@ pub fn build(state: Arc<AppState>) -> Router {
         .route(
             "/api/jobs/{cluster}/{ns}/{name}/metrics",
             get(jobs::metrics),
+        )
+        // 流语义健康报告（checkpoint / 重启 / 背压 / 倾斜 / 水位线的复合判定）
+        .route("/api/jobs/{cluster}/{ns}/{name}/health", get(jobs::health))
+        // checkpoint 时间线（含失败归因），事故复盘用
+        .route(
+            "/api/jobs/{cluster}/{ns}/{name}/checkpoints",
+            get(jobs::checkpoints),
         )
         .route("/api/jobs/{cluster}/{ns}/{name}/log", get(jobs::log))
         .route(
@@ -127,6 +145,8 @@ pub fn build(state: Arc<AppState>) -> Router {
         )
         .route("/api/alerts/events", get(alerts::list_events))
         .route("/api/alerts/events/{id}/ack", post(alerts::ack_event))
+        // Alertmanager webhook 接收端：共享令牌鉴权，不走会话与 CSRF（见 handler 注释）
+        .route("/api/alerts/ingest", post(alerts::ingest))
         .route("/api/sessions", get(sessions::list).post(sessions::create))
         .route(
             "/api/sessions/{cluster}/{ns}/{name}/sql-gateway",
@@ -159,6 +179,11 @@ pub fn build(state: Arc<AppState>) -> Router {
         .route("/api/admin/vacuum", post(admin::vacuum))
         .route("/api/admin/backup", get(admin::backup))
         .route("/api/admin/diagnostic", get(admin::diagnostic))
+        // 一键诊断包（zip）：CRD + 事件 + 异常 + 指标 + 日志 + 审计
+        .route(
+            "/api/admin/diagnostic/package",
+            get(admin::diagnostic_package),
+        )
         .route("/api/admin/crd-schema/{name}", get(admin::crd_schema))
         // ---- 运行期配置
         .route("/api/settings", get(settings::get).post(settings::save))
@@ -225,6 +250,56 @@ pub fn build(state: Arc<AppState>) -> Router {
         .route("/api/metrics/query", get(metrics::query))
         .route("/api/metrics/query_range", get(metrics::query_range))
         .route("/api/prometheus/discover", get(metrics::discover))
+        // ---- 治理：成本 / 配额 / 拓扑 / 漂移
+        .route("/api/cost", get(governance::get_cost))
+        .route(
+            "/api/namespaces/{cluster}/{ns}/quota",
+            get(governance::get_quota).post(governance::apply_quota),
+        )
+        .route(
+            "/api/jobs/{cluster}/{ns}/{name}/topology",
+            get(governance::get_topology),
+        )
+        .route(
+            "/api/jobs/{cluster}/{ns}/{name}/drift",
+            get(governance::get_drift),
+        )
+        // 漂移列表视图：批量扫描（并发 8，60s 缓存）
+        .route("/api/drift", get(governance::scan_drift))
+        // ---- 底座治理：网络隔离 / 存储生命周期 / 准入配额 / 节点容量
+        .route(
+            "/api/namespaces/{cluster}/{ns}/network-policy",
+            get(infra::get_network_policy).post(infra::apply_network_policy),
+        )
+        .route("/api/storage", get(infra::storage_overview))
+        .route(
+            "/api/storage/{cluster}/{ns}/{name}",
+            axum::routing::delete(infra::delete_pvc),
+        )
+        .route(
+            "/api/namespaces/{cluster}/{ns}/admission",
+            get(infra::admission_check),
+        )
+        .route("/api/clusters/{id}/capacity", get(infra::cluster_capacity))
+        // ---- 观测洞察：日志聚合（JM+TM 合并）/ 合规报表
+        .route(
+            "/api/jobs/{cluster}/{ns}/{name}/logs/aggregate",
+            get(insight::aggregate_logs),
+        )
+        .route("/api/compliance", get(insight::compliance_report))
+        // ---- 生命周期治理：模板档位 / 空闲回收 / SLO / 事件因果链
+        .route("/api/tiers", get(lifecycle::list_tiers))
+        .route("/api/tiers/detect", get(lifecycle::detect_tier))
+        .route("/api/reclaim", get(lifecycle::reclaim_preview))
+        .route("/api/reclaim/apply", post(lifecycle::reclaim_apply))
+        .route(
+            "/api/jobs/{cluster}/{ns}/{name}/slo",
+            get(lifecycle::job_slo),
+        )
+        .route(
+            "/api/jobs/{cluster}/{ns}/{name}/timeline",
+            get(lifecycle::job_timeline),
+        )
         // ---- 监控接入下发
         .route(
             "/api/observability/podmonitor",
@@ -247,6 +322,11 @@ pub fn build(state: Arc<AppState>) -> Router {
             "/api/jobs/{cluster}/{ns}/{name}/image",
             post(jobs::set_image),
         )
+        // 带编排的升级：预检 → savepoint → 切换 → 验证 → 失败自动回滚（长请求）
+        .route(
+            "/api/jobs/{cluster}/{ns}/{name}/upgrade",
+            post(jobs::upgrade),
+        )
         .route(
             "/api/jobs/{cluster}/{ns}/{name}/restore",
             post(jobs::restore),
@@ -266,15 +346,33 @@ pub fn build(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/jobs/{cluster}/{ns}/{name}/autoscaler",
-            post(jobs::set_autoscaler),
+            post(jobs::set_autoscaler).get(jobs::get_autoscaler),
         )
         .route(
             "/api/jobs/{cluster}/{ns}/{name}/rest-exposed",
             post(jobs::set_rest_exposed),
         )
+        // 调度面：podTemplate 白名单读写（亲和/污点/优先级/PVC/资源）
+        .route(
+            "/api/jobs/{cluster}/{ns}/{name}/scheduling",
+            get(jobs::get_scheduling).put(jobs::put_scheduling),
+        )
         .route(
             "/api/jobs/{cluster}/{ns}/{name}/blue-green",
             post(jobs::create_blue_green).get(jobs::blue_green_status),
+        )
+        // 中止 / 进度（promote 在 operator 1.17 里不存在，接口如实拒绝并说明）
+        .route(
+            "/api/jobs/{cluster}/{ns}/{name}/blue-green/abort",
+            post(jobs::abort_blue_green),
+        )
+        .route(
+            "/api/jobs/{cluster}/{ns}/{name}/blue-green/promote",
+            post(jobs::promote_blue_green),
+        )
+        .route(
+            "/api/jobs/{cluster}/{ns}/{name}/blue-green/steps",
+            get(jobs::blue_green_steps),
         )
         // ---- 只读反代（Flink Web UI）
         .route("/proxy/{cluster}/{ns}/{name}", any(proxy::handle_root))
@@ -318,20 +416,59 @@ pub fn build(state: Arc<AppState>) -> Router {
         ))
         // SPA 的 index.html 必须每次回源，否则改了前端、用户刷新还是旧 bundle；
         // assets 文件名带 hash，可以照常缓存。
+        //
+        // 同一层顺手补**安全响应头**（security-audit 项）：
+        // - 没有 X-Frame-Options/CSP 时，任何站点都能把控制台嵌进 iframe，
+        //   而页面上"删除作业/回滚"是一键动作 → 点击劫持直接绕过了 CSRF 双提交；
+        // - /api/* 的 JSON 含作业 YAML、日志、审计，必须 no-store，避免共用机器上
+        //   后退键/磁盘缓存把 A 的数据交给 B。
         .layer(axum::middleware::map_response(
             |mut resp: axum::response::Response| async move {
-                let is_html = resp
+                let ctype = resp
                     .headers()
                     .get(header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
-                    .map(|v| v.starts_with("text/html"))
-                    .unwrap_or(false);
+                    .unwrap_or("")
+                    .to_string();
+                let is_html = ctype.starts_with("text/html");
                 if is_html {
                     resp.headers_mut().insert(
                         header::CACHE_CONTROL,
                         HeaderValue::from_static("no-cache, must-revalidate"),
                     );
+                } else {
+                    // 非静态资源（API / 代理 / 日志）一律不缓存
+                    resp.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store, no-cache, must-revalidate, private"),
+                    );
+                    resp.headers_mut()
+                        .insert(header::VARY, HeaderValue::from_static("Cookie"));
                 }
+                let h = resp.headers_mut();
+                // 点击劫持：直接禁止被嵌入
+                h.insert(
+                    header::HeaderName::from_static("x-frame-options"),
+                    HeaderValue::from_static("DENY"),
+                );
+                h.insert(
+                    header::HeaderName::from_static("content-security-policy"),
+                    HeaderValue::from_static(
+                        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
+                    ),
+                );
+                h.insert(
+                    header::HeaderName::from_static("x-content-type-options"),
+                    HeaderValue::from_static("nosniff"),
+                );
+                h.insert(
+                    header::HeaderName::from_static("referrer-policy"),
+                    HeaderValue::from_static("no-referrer"),
+                );
+                h.insert(
+                    header::HeaderName::from_static("x-permitted-cross-domain-policies"),
+                    HeaderValue::from_static("none"),
+                );
                 resp
             },
         ))

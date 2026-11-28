@@ -38,6 +38,63 @@ async fn main() -> anyhow::Result<()> {
     store.migrate().await?;
     info!(backend = store.dialect().as_str(), "metadata store ready");
     store.seed_default_profile().await?;
+    // 默认告警规则：表为空时落四条。否则"告警中心"永远是空的、每 60s 空转，
+    // 用户以为平台不会报警（真机第一次打开就是这个状态）。
+    match store.seed_default_alert_rules().await {
+        Ok(0) => {}
+        Ok(n) => info!(rules = n, "default alert rules seeded"),
+        Err(e) => warn!(error = %e, "seed default alert rules failed"),
+    }
+
+    // 1.5) 单实例租约
+    //
+    // watcher、告警求值、保留期清理、MCP 令牌桶、写操作单飞表全是进程内状态。
+    // 起两个副本不会"更 HA"，只会各自 upsert 同一份索引、重复发告警、
+    // 让审批令牌被双花。K8s 没有给平台这一层选主，所以自己用一张表把门关上。
+    //
+    // - 拿到租约才开始干活；拿不到直接退出（退出码 3），让 kubelet 看到
+    //   CrashLoopBackOff 而不是"两个实例都在跑但数据不对劲"。
+    // - 显式放开用 `FLINKOPS_ALLOW_MULTI_INSTANCE=1`（只读多副本、或你确定
+    //   后端 PG 且能容忍重复告警时）。
+    let instance_id = format!(
+        "{}#{}",
+        local_hostname(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let lease_ttl = std::time::Duration::from_secs(cfg.lease_ttl_secs);
+    if cfg.allow_multi_instance {
+        warn!(
+            instance = %instance_id,
+            "FLINKOPS_ALLOW_MULTI_INSTANCE=1：已跳过单实例租约，多副本会重复 watch/告警/清理"
+        );
+    } else {
+        let pid = std::process::id() as i64;
+        match store
+            .acquire_instance_lease(&instance_id, &local_hostname(), pid, lease_ttl)
+            .await
+        {
+            Ok(None) => info!(instance = %instance_id, "instance lease acquired"),
+            Ok(Some(holder)) => {
+                eprintln!(
+                    "\n另一个 FlinkOps 实例正在使用同一份元数据：{}\n\
+                     \n\
+                     多副本会各自 watch 同一批作业、重复发告警、让审批令牌被用两次。\n\
+                     \n\
+                     处理方式：\n\
+                     \x20 1) 确认只跑一个副本（Helm 的 replicas 保持 1）\n\
+                     \x20 2) 如果旧实例已经死了，等 {}s 租约过期后重启即可\n\
+                     \x20 3) 只是想要只读多副本？设 FLINKOPS_ALLOW_MULTI_INSTANCE=1 并自担风险\n",
+                    holder.holder(),
+                    cfg.lease_ttl_secs
+                );
+                std::process::exit(3);
+            }
+            Err(e) => {
+                // 租约表读不到说明库有问题；继续跑等于放弃一致性保护
+                return Err(anyhow::anyhow!("无法获取单实例租约：{e}"));
+            }
+        }
+    }
 
     // 2) 集群（失败不阻塞启动：至少静态页与只读视图能起来）
     let mut clusters = HashMap::new();
@@ -100,11 +157,14 @@ async fn main() -> anyhow::Result<()> {
         rest_cache: tokio::sync::RwLock::new(HashMap::new()),
         throughput_cache: tokio::sync::RwLock::new(HashMap::new()),
         mcp_rate: tokio::sync::RwLock::new(HashMap::new()),
+        sso_states: tokio::sync::RwLock::new(HashMap::new()),
         approvals_tx,
         prom_cache: tokio::sync::RwLock::new(None),
         sync_lock: tokio::sync::Mutex::new(()),
         heavy_cache: tokio::sync::RwLock::new(HashMap::new()),
         inflight: std::sync::Mutex::new(HashMap::new()),
+        watchers: std::sync::Mutex::new(HashMap::new()),
+        heavy_locks: std::sync::Mutex::new(HashMap::new()),
         actual_parallelism: std::sync::Mutex::new(HashMap::new()),
         login_throttle: std::sync::Mutex::new(HashMap::new()),
         last_index_at: std::sync::Mutex::new(None),
@@ -120,7 +180,8 @@ async fn main() -> anyhow::Result<()> {
 
     // 3.2) 每个集群挂 watch：作业变化实时进索引（轮询只做兜底对账）
     for (id, c) in state.cluster_entries().await {
-        let _ = routes::jobs::spawn_cluster_watcher(state.clone(), id.clone(), c);
+        let handles = routes::jobs::spawn_cluster_watcher(state.clone(), id.clone(), c);
+        state.replace_watchers(&id, handles);
         info!(cluster = %id, "job watcher started");
     }
 
@@ -139,6 +200,43 @@ async fn main() -> anyhow::Result<()> {
                     Ok(0) => {}
                     Ok(n) => tracing::debug!(synced = n, "periodic job index resync"),
                     Err(e) => warn!(error = %e, "periodic sync failed"),
+                }
+            }
+        });
+    }
+
+    // 3.6) 后台：租约心跳（TTL 的 1/3 一次）
+    //
+    // 心跳失败只告警不退出：数据库抖一下就把服务打死，比多实例风险更糟。
+    // 真被抢走了会在下一轮 heartbeat 返回 false，日志里能直接看到。
+    if !cfg.allow_multi_instance {
+        let store = state.store.clone();
+        let id = instance_id.clone();
+        let every = (cfg.lease_ttl_secs / 3).max(3);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(every));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut warned = false;
+            loop {
+                tick.tick().await;
+                match store.heartbeat_instance_lease(&id).await {
+                    Ok(true) => {
+                        if warned {
+                            info!(instance = %id, "instance lease renewed");
+                            warned = false;
+                        }
+                    }
+                    Ok(false) => {
+                        if !warned {
+                            warn!(
+                                instance = %id,
+                                "instance lease 已不属于本进程（可能被另一实例抢占）：\
+                                 请立即确认是否有多副本在跑，重复的 watcher/告警会互相覆盖"
+                            );
+                            warned = true;
+                        }
+                    }
+                    Err(e) => warn!(error = %e, "instance lease heartbeat failed"),
                 }
             }
         });
@@ -202,6 +300,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // 5) 路由 + 监听
+    // 租约释放要在 `state` 被 build 吃掉之后执行，所以先留一份 store 句柄
+    let lease_store = state.store.clone();
     let app = routes::build(state);
     let listener = match tokio::net::TcpListener::bind(cfg.bind).await {
         Ok(l) => l,
@@ -246,7 +346,25 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    // 主动放租约：滚动重启时不用等 TTL 过期（否则新 Pod 会直接被 exit(3)）。
+    if !cfg.allow_multi_instance {
+        let _ = lease_store.release_instance_lease(&instance_id).await;
+        info!(instance = %instance_id, "instance lease released");
+    }
     Ok(())
+}
+
+/// 本机名（租约里只用于"谁在占着"的可读提示）：容器里通常是 Pod 名。
+fn local_hostname() -> String {
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(v) = std::env::var(key) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    "unknown-host".to_string()
 }
 
 /// 展示用的主机名：监听 `0.0.0.0` / `[::]` 时点击用的应该是本机回环地址。

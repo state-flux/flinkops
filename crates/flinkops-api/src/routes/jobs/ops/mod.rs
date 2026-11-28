@@ -4,10 +4,16 @@
 
 mod autoscaler;
 mod bluegreen;
+mod bluegreen_actions;
 mod ingress;
 mod ops_actions;
+mod scheduling;
+mod upgrade;
 
 pub use autoscaler::AutoscalerBody;
 pub use bluegreen::*;
+pub use bluegreen_actions::*;
 pub use ingress::*;
 pub use ops_actions::*;
+pub use scheduling::{get_scheduling, put_scheduling, SchedulingBody};
+pub use upgrade::*;

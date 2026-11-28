@@ -5,13 +5,18 @@ use std::sync::Arc;
 
 use crate::state::AppState;
 
+/// 有效性校验同 rbac：只有真实 Token 才免 CSRF（浏览器没有 Bearer，不受影响）。
+async fn is_valid_mcp(st: &Arc<AppState>, headers: &axum::http::HeaderMap) -> bool {
+    crate::mcp_guard::peek_valid(st, headers).await.is_some()
+}
+
 /// CSRF 双提交校验：登录时下发非 HttpOnly 的 `flinkops_csrf`，
 /// 前端把同一个值放进 `X-CSRF-Token`；两者不一致就拒绝。
 ///
 /// 为什么不用 `SameSite=Strict` 就够了：Lax 仍允许顶级导航式 POST，
 /// 而且平台被嵌在门户/iframe 里时 SameSite 语义不可靠。双提交是零存储的兜底。
 pub(crate) async fn csrf_guard(
-    axum::extract::State(_st): axum::extract::State<Arc<AppState>>,
+    axum::extract::State(st): axum::extract::State<Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -28,7 +33,9 @@ pub(crate) async fn csrf_guard(
     let path = req.uri().path().to_string();
     if !path.starts_with("/api/")
         || path.starts_with("/api/login")
-        || crate::mcp_guard::is_mcp(req.headers())
+        // Alertmanager 回推没有会话 Cookie/CSRF，它用共享令牌（handler 内校验）
+        || path.starts_with("/api/alerts/ingest")
+        || is_valid_mcp(&st, req.headers()).await
     {
         return next.run(req).await;
     }

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * API 客户端：与 axum 后端的唯一出口。
  *
  * 约定：
@@ -10,6 +10,11 @@
 export type ApiErrorBody = { error: { code: string; message: string } };
 
 export class ApiError extends Error {
+  /** 高危动作被审批闸门拦下时，服务端建单的编号（`approval_required:<id>`） */
+  approvalId?: string;
+  /** 删除/取消被状态守卫拦下时的原因（`state_loss_risk:<原因>`） */
+  stateLossReason?: string;
+
   constructor(
     readonly code: string,
     message: string,
@@ -129,6 +134,29 @@ export async function request<T>(
     } catch {
       /* 非 JSON 响应（例如反代的纯文本 502） */
     }
+    // 高危动作的服务端闸门：`approval_required:<id>` 是"已建单、等人批"，
+    // 不是失败。统一在这里翻译成人话，让每个按钮都自动获得一致提示，
+    // 而不是把 `approval_required:ap_xxx` 原样丢给用户。
+    const APPROVAL_PREFIX = "approval_required:";
+    if (message.startsWith(APPROVAL_PREFIX)) {
+      const approvalId = message.slice(APPROVAL_PREFIX.length).trim();
+      const friendly =
+        `该操作需要审批（单号 ${approvalId}）。` +
+        `到「MCP 与审批」页批准后，再点一次同一个操作即可生效；` +
+        `动作、参数、目标完全一致才认，且只用一次。`;
+      const err = new ApiError("approval_required", friendly, resp.status);
+      err.approvalId = approvalId;
+      throw err;
+    }
+    // 删除/取消前的状态守卫：`state_loss_risk:<原因>` 表示"这个作业还有没落盘的状态"。
+    // 单独给一个 code，UI 才能弹"确认丢状态"而不是把一段技术说明丢给用户。
+    const RISK_PREFIX = "state_loss_risk:";
+    if (message.startsWith(RISK_PREFIX)) {
+      const reason = message.slice(RISK_PREFIX.length).trim();
+      const err = new ApiError("state_loss_risk", reason, resp.status);
+      err.stateLossReason = reason;
+      throw err;
+    }
     throw new ApiError(code, message, resp.status);
   }
   if (resp.status === 204) return undefined as T;
@@ -228,7 +256,57 @@ export type JobSummary = {
   health?: "green" | "yellow" | "red";
 };
 
+export type HealthReason = {
+  code: string;
+  severity: "critical" | "warn" | "info";
+  message: string;
+  observed?: number;
+};
+
+export type HealthReport = {
+  level: "green" | "yellow" | "red";
+  score: number;
+  reasons: HealthReason[];
+  degraded?: string;
+  evaluatedAt: string;
+};
+
+export type UpgradeResult = {
+  ok: boolean;
+  from: string;
+  to: string;
+  upgradeMode: string;
+  stable: boolean;
+  checkpointOk?: boolean | null;
+  warnings: string[];
+  phases: Record<string, unknown>[];
+};
+
 export const jobs = {
+  /** 流语义健康报告（checkpoint / 重启 / 背压 / 倾斜 / 水位线） */
+  health: (cluster: string, ns: string, name: string) =>
+    request<HealthReport>(`/api/jobs/${cluster}/${ns}/${name}/health`),
+  /**
+   * 带编排的升级：预检 → savepoint → 切换 → 验证 → 失败自动回滚。
+   * 这是**长请求**（savepoint + 等 STABLE），默认 15s 一定不够，这里放宽到 20 分钟。
+   */
+  upgrade: (
+    cluster: string,
+    ns: string,
+    name: string,
+    body: {
+      image: string;
+      upgradeMode?: string;
+      autoRollback?: boolean;
+      savepointTimeoutSecs?: number;
+      readyTimeoutSecs?: number;
+    },
+  ) =>
+    request<UpgradeResult>(`/api/jobs/${cluster}/${ns}/${name}/upgrade`, {
+      method: "POST",
+      body: JSON.stringify(body),
+      timeoutMs: 1_200_000,
+    }),
   list: (
     params: { cluster?: string; namespace?: string; refresh?: boolean; timeoutMs?: number } = {},
   ) => {
@@ -270,10 +348,11 @@ export const jobs = {
   exceptions: (cluster: string, ns: string, name: string) =>
     request<FlinkExceptions>(`/api/jobs/${cluster}/${ns}/${name}/exceptions`),
   /** 删除作业（不可逆） */
-  remove: (cluster: string, ns: string, name: string) =>
-    request<{ ok: boolean; deleted: string }>(`/api/jobs/${cluster}/${ns}/${name}`, {
-      method: "DELETE",
-    }),
+  remove: (cluster: string, ns: string, name: string, force = false) =>
+    request<{ ok: boolean; deleted: string }>(
+      `/api/jobs/${cluster}/${ns}/${name}${force ? "?force=true" : ""}`,
+      { method: "DELETE" },
+    ),
   /** 滚动升级到新镜像 */
   setImage: (cluster: string, ns: string, name: string, image: string, upgradeMode = "savepoint") =>
     request<{ ok: boolean; image: string; upgradeMode: string }>(
@@ -299,9 +378,9 @@ export const jobs = {
       `/api/jobs/${cluster}/${ns}/${name}/restore`,
       { method: "POST", body: JSON.stringify({ path }), timeoutMs: 240_000 },
     ),
-  cancel: (cluster: string, ns: string, name: string) =>
+  cancel: (cluster: string, ns: string, name: string, force = false) =>
     request<{ ok: boolean; state: string; upgradeMode: string; note?: string }>(
-      `/api/jobs/${cluster}/${ns}/${name}/cancel`,
+      `/api/jobs/${cluster}/${ns}/${name}/cancel${force ? "?force=true" : ""}`,
       { method: "POST" },
     ),
   rollback: (cluster: string, ns: string, name: string, image?: string) =>
@@ -503,6 +582,42 @@ export type SessionCluster = {
   usedSlots?: number;
   idleTtl?: string;
   sqlGateway?: string;
+  /** 版本兼容矩阵：SQL 工作台等入口按它灰化 */
+  features?: FeatureState[];
+};
+
+/** 一条特性的可用性（后端 `flinkops_core::compat` 求值，前端只读） */
+export type FeatureState = {
+  id: "sql_gateway" | "watermark_alignment" | "async_profiler" | "unaligned_checkpoints" |
+    "snapshot_crd" | "blue_green_crd" | "session_job_crd" | string;
+  label: string;
+  available: boolean;
+  reason?: string;
+};
+
+export type CompatReport = {
+  flinkVersion?: string | null;
+  flinkMinor?: number | null;
+  features: FeatureState[];
+  crds: string[];
+  operator: { found: boolean; items?: unknown[]; error?: string };
+  table: {
+    id: string;
+    label: string;
+    minFlinkMinor?: number | null;
+    requiresKind?: string | null;
+    note: string;
+  }[];
+};
+
+/** 版本兼容矩阵（哪些入口在当前 Flink 版本 / CRD 下真的可用） */
+export const compat = {
+  get: (params: { cluster?: string; flink?: string } = {}) => {
+    const q = new URLSearchParams();
+    if (params.cluster) q.set("cluster", params.cluster);
+    if (params.flink) q.set("flink", params.flink);
+    return request<CompatReport>(`/api/compat?${q}`);
+  },
 };
 
 /** 原生 Flink UI 的只读反代地址（iframe / 新标签打开） */
@@ -677,6 +792,11 @@ export const admin = {
     prometheusUrl?: string;
     sqlRunnerJar?: string;
     sqlRunnerArgsStyle?: string;
+    /** 成本单价（元/月）：CPU 核、GiB 内存、GB 存储 */
+    priceCpuCoreMonth?: number;
+    priceMemGibMonth?: number;
+    priceStorageGbMonth?: number;
+    priceCurrency?: string;
   }) => request<{ ok: boolean }>("/api/settings", { method: "POST", body: JSON.stringify(body) }),
   resetSettings: () =>
     request<{ ok: boolean; note: string }>("/api/settings/reset", { method: "POST" }),

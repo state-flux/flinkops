@@ -50,7 +50,79 @@ const ALLOWED_PREFIXES: &[&str] = &[
 /// 粗粒度 parser：跳过字符串字面量，逐个取标识符，按"后面跟什么"判断它是
 /// 函数名（后跟 `(`）、标签名（后跟 `=`/`!`/`~`）还是指标名。
 /// 指标名（含下划线且不是纯数字）必须在白名单前缀里。
+/// `__name__` 匹配器是否只指向白名单指标。
+///
+/// 允许 `{__name__=~"flink_.*"}`（仍是 Flink 指标），
+/// 拒绝 `{__name__=~".+"}`、`{__name__=~"flink_|mysql_.+"}`（`|` 一步跨到别的业务）——
+/// 这是此前 guard 最容易被绕过的地方。
+fn name_matcher_allowed(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    let mut seen = 0usize;
+    while let Some(pos) = rest.find("__name__") {
+        seen += 1;
+        let after = &rest[pos + "__name__".len()..];
+        // 跳过空白与 = / =~ / !=
+        let after = after.trim_start();
+        let after = after
+            .trim_start_matches('=')
+            .trim_start_matches('~')
+            .trim_start();
+        let Some(q) = after.chars().next() else {
+            return false;
+        };
+        if q != '"' && q != '\'' {
+            return false;
+        }
+        let body = &after[1..];
+        let Some(end) = body.find(q) else {
+            return false;
+        };
+        let literal = &body[..end];
+        // 拼接/前瞻一律拒绝
+        if literal.contains('|') || literal.contains("(?") {
+            return false;
+        }
+        // 取到第一个正则元字符之前的前缀
+        let prefix_end = literal
+            .find(['.', '*', '+', '?', '[', '(', '^', '$'])
+            .unwrap_or(literal.len());
+        let prefix = &literal[..prefix_end];
+        if prefix.is_empty() {
+            return false;
+        }
+        let ok = ALLOWED_PREFIXES
+            .iter()
+            .any(|p| prefix.starts_with(p) || p.starts_with(prefix));
+        if !ok {
+            return false;
+        }
+        // 允许 `flink_.*` 这种"前缀 + 通配"，但整段不能以通配开头去捞所有指标
+        if prefix.chars().all(|c| c == '_') {
+            return false;
+        }
+        rest = &body[end..];
+    }
+    seen > 0
+}
 fn guard_query(query: &str) -> Result<()> {
+    // ---- 先堵两个"整条表达式"级别的绕过（security-audit 项）：
+    // 1) `{__name__=~".+"}` / `{__name__="mysql_x"}`：花括号开头可以选任意指标，
+    //    而下面的 token 扫描会把 `__name__` 当成"标签名"直接放过；
+    // 2) `__name__` 出现在任何位置，都是"按名字匹配指标"，等同绕过白名单。
+    let lower = query.to_ascii_lowercase();
+    if lower.contains("__name__") && !name_matcher_allowed(query) {
+        return Err(Error::BadRequest(
+            "PromQL 的 __name__ 匹配器只允许指向白名单指标（如 flink_.*），不能用 | 拼别的指标"
+                .into(),
+        ));
+    }
+    let trimmed = query.trim_start();
+    if trimmed.starts_with('{') {
+        return Err(Error::BadRequest(
+            "PromQL 必须以白名单指标名开头，不能以 { 选择器开头".into(),
+        ));
+    }
     let chars: Vec<char> = query.chars().collect();
     let mut i = 0usize;
     let mut in_str: Option<char> = None;

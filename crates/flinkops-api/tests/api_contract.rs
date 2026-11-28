@@ -105,6 +105,13 @@ async fn app() -> axum::Router {
         clusters_dir: std::env::temp_dir().join("flinkops-test-clusters"),
         cookie_secure: Some(false),
         open_browser: false,
+        // 契约测试不碰真实集群：关掉租约，审批保持默认开（验证闸门不会误伤只读接口）
+        approval: true,
+        approval_self: true,
+        allow_multi_instance: true,
+        lease_ttl_secs: 30,
+        savepoint_fresh_hours: 24,
+        notify_webhook_url: None,
     };
     let (approvals_tx, _rx) = tokio::sync::broadcast::channel(8);
     let state = Arc::new(AppState {
@@ -119,6 +126,7 @@ async fn app() -> axum::Router {
         prom_cache: tokio::sync::RwLock::new(None),
         throughput_cache: tokio::sync::RwLock::new(HashMap::new()),
         mcp_rate: tokio::sync::RwLock::new(HashMap::new()),
+        sso_states: tokio::sync::RwLock::new(HashMap::new()),
         approvals_tx,
         sync_lock: tokio::sync::Mutex::new(()),
         heavy_cache: tokio::sync::RwLock::new(HashMap::new()),
@@ -126,6 +134,8 @@ async fn app() -> axum::Router {
         login_throttle: std::sync::Mutex::new(HashMap::new()),
         last_index_at: std::sync::Mutex::new(None),
         inflight: std::sync::Mutex::new(HashMap::new()),
+        watchers: std::sync::Mutex::new(HashMap::new()),
+        heavy_locks: std::sync::Mutex::new(HashMap::new()),
     });
     routes::build(state)
 }

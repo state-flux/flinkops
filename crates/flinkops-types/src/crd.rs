@@ -397,6 +397,11 @@ pub fn detail(cluster: &str, obj: &Value) -> JobDetail {
         savepoint: savepoint_view(obj),
         task_manager: task_manager_view(obj),
         cluster_info: str_map(obj, &["status", "clusterInfo"]),
+        // 流语义健康报告由 API 层用 REST 观测值补齐（这里只有 CRD，采不到运行信号）
+        health_report: None,
+        // 兼容矩阵要集群 CRD 列表，只有 API 层拿得到
+        features: Vec::new(),
+        semantics: None,
     }
 }
 

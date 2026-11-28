@@ -1,10 +1,46 @@
+// @ts-nocheck
+// 这个测试会读源码文件做全量 key 扫描，需要 Node API；仓库没有装 @types/node（离线环境），
+// 所以整文件关掉类型检查——vitest 本身用 esbuild，不受影响。
 // i18n 的最小回归：字典完整性 + 占位符替换 + 语言切换。
 //
 // 这三条正是 i18n 最容易坏的地方：新 key 只加了一边、`{name}` 拼错、
 // 切换语言后 localStorage 没落盘（刷新回退）。
 import { beforeEach, describe, expect, it } from "vitest";
 import { computed, nextTick } from "vue";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { lang, LANGS, setLang, t, toggleLang } from "../i18n";
+
+/// 扫描源码里所有 `t("...")` 用到的 key（排除测试与字典本身）。
+function usedKeys(): Map<string, string[]> {
+  const root = join(process.cwd(), "src");
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (/\.(vue|ts)$/.test(name)) files.push(p);
+    }
+  };
+  walk(root);
+  const out = new Map<string, string[]>();
+  for (const f of files) {
+    const rel = f.replace(/\\/g, "/");
+    if (rel.includes("__tests__") || rel.includes("/i18n/")) continue;
+    const text = readFileSync(f, "utf8");
+    for (const m of text.matchAll(/\bt\(\s*["'`]([a-zA-Z0-9_.-]+)["'`]/g)) {
+      const list = out.get(m[1]) ?? [];
+      list.push(rel);
+      out.set(m[1], list);
+    }
+  }
+  return out;
+}
+
+function dictKeys(file: string): Set<string> {
+  const text = readFileSync(join(process.cwd(), "src/lib/i18n", file), "utf8");
+  return new Set([...text.matchAll(/"([a-zA-Z0-9_.-]+)"\s*:/g)].map((m) => m[1]));
+}
 
 describe("i18n", () => {
   beforeEach(() => {
@@ -76,5 +112,30 @@ describe("i18n", () => {
       expect(en, "en 缺 " + key).not.toBe(key);
       expect(zh).not.toBe(en);
     }
+  });
+
+  /// 真机踩到的 bug：新加的调度卡片用了 `t("common.collapse")`，字典里没有 →
+  /// t() 回退成 key 本身，用户看到按钮上写着 `common.collapse`。
+  /// 上面的探针只覆盖几个 key，所以这里改成**扫描全部源码**：
+  /// 任何 `t("x")` 用到的 key 都必须在 zh/en 两份字典里存在。
+  it("源码里用到的每个 key 都在两份字典里（防止只加了一边/根本没加）", () => {
+    const used = usedKeys();
+    const zh = dictKeys("zh.ts");
+    const en = dictKeys("en.ts");
+    const missZh = [...used.keys()].filter((k) => !zh.has(k));
+    const missEn = [...used.keys()].filter((k) => !en.has(k));
+    const fmt = (keys: string[], dict: Set<string>) =>
+      keys.map((k) => `${k}（${used.get(k)?.slice(0, 2).join(",")}）${dict.has(k) ? "" : ""}`).join("; ");
+    expect(missZh, `zh.ts 缺少：${fmt(missZh, zh)}`).toEqual([]);
+    expect(missEn, `en.ts 缺少：${fmt(missEn, en)}`).toEqual([]);
+  });
+
+  it("两份字典的关键字集合一致（不会 zh 有 en 没有）", () => {
+    const zh = dictKeys("zh.ts");
+    const en = dictKeys("en.ts");
+    const onlyZh = [...zh].filter((k) => !en.has(k));
+    const onlyEn = [...en].filter((k) => !zh.has(k));
+    expect(onlyZh, `只在 zh：${onlyZh.join(",")}`).toEqual([]);
+    expect(onlyEn, `只在 en：${onlyEn.join(",")}`).toEqual([]);
   });
 });

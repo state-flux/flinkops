@@ -41,6 +41,7 @@ const router = createRouter({
       component: lazy(() => import("./views/Savepoints.vue")),
     },
     { path: "/metrics", name: "metrics", component: lazy(() => import("./views/Metrics.vue")) },
+  { path: "/cost", name: "cost", component: lazy(() => import("./views/Cost.vue")) },
     { path: "/alerts", name: "alerts", component: lazy(() => import("./views/Alerts.vue")) },
     { path: "/submit", name: "submit", component: lazy(() => import("./views/Submit.vue")) },
     { path: "/editor/:cluster?/:ns?/:name?", name: "editor", component: Editor, props: true },

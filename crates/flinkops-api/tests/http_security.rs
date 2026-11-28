@@ -36,6 +36,13 @@ async fn make_app() -> (axum::Router, Arc<AppState>) {
         clusters_dir: std::env::temp_dir().join("flinkops-test-clusters"),
         cookie_secure: Some(false),
         open_browser: false,
+        // 测试里关掉单实例租约（每个用例都建独立 sqlite），审批默认开以便覆盖闸门
+        approval: true,
+        approval_self: true,
+        allow_multi_instance: true,
+        lease_ttl_secs: 30,
+        savepoint_fresh_hours: 24,
+        notify_webhook_url: None,
     };
     let (approvals_tx, _rx) = tokio::sync::broadcast::channel(8);
     let state = Arc::new(AppState {
@@ -50,6 +57,7 @@ async fn make_app() -> (axum::Router, Arc<AppState>) {
         prom_cache: tokio::sync::RwLock::new(None),
         throughput_cache: tokio::sync::RwLock::new(HashMap::new()),
         mcp_rate: tokio::sync::RwLock::new(HashMap::new()),
+        sso_states: tokio::sync::RwLock::new(HashMap::new()),
         approvals_tx,
         sync_lock: tokio::sync::Mutex::new(()),
         heavy_cache: tokio::sync::RwLock::new(HashMap::new()),
@@ -57,6 +65,8 @@ async fn make_app() -> (axum::Router, Arc<AppState>) {
         login_throttle: std::sync::Mutex::new(HashMap::new()),
         last_index_at: std::sync::Mutex::new(None),
         inflight: std::sync::Mutex::new(HashMap::new()),
+        watchers: std::sync::Mutex::new(HashMap::new()),
+        heavy_locks: std::sync::Mutex::new(HashMap::new()),
     });
     (routes::build(state.clone()), state)
 }
@@ -82,6 +92,31 @@ fn json_req(
     }
     if let Some(t) = csrf {
         b = b.header("x-csrf-token", t);
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+/// 带额外请求头的版本（用于回归"伪造 Bearer 不该提权"）。
+fn json_req_with_headers(
+    method: &str,
+    uri: &str,
+    body: &str,
+    cookies: Option<&str>,
+    csrf: Option<&str>,
+    extra: &[(&str, &str)],
+) -> Request<Body> {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(c) = cookies {
+        b = b.header(header::COOKIE, c);
+    }
+    if let Some(t) = csrf {
+        b = b.header("x-csrf-token", t);
+    }
+    for (k, v) in extra {
+        b = b.header(*k, *v);
     }
     b.body(Body::from(body.to_string())).unwrap()
 }
@@ -443,4 +478,77 @@ async fn cluster_endpoints_reject_broken_kubeconfig() {
         .unwrap();
     let body = body_text(resp).await;
     assert!(!body.contains("\"broken\""), "失败不应留下集群条目：{body}");
+}
+
+// ---------------------------------------------------------------- security-audit 回归
+
+/// **critical**：任何带"形状正确"的 `Authorization: Bearer` 都不能跳过 RBAC/CSRF。
+///
+/// 旧实现里 rbac_guard/csrf_guard 只看 `Bearer fko_pat_x_y` 的**形状**就整层跳过，
+/// 而身份仍是会话 Cookie → viewer 伪造一个 Bearer 就能 POST /api/tokens 造 admin Token。
+#[tokio::test]
+async fn forged_bearer_header_must_not_bypass_rbac_or_csrf() {
+    let (app, st) = make_app().await;
+    st.store
+        .upsert_user(
+            "bob",
+            Some(&flinkops_store::hash_password("bob-pass-1")),
+            "viewer",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(json_req(
+            "POST",
+            "/api/login",
+            r#"{"username":"bob","password":"bob-pass-1"}"#,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let session = pick_cookie(&resp, "flinkops_session").unwrap();
+    let csrf = pick_cookie(&resp, "flinkops_csrf").unwrap();
+    let cookies = format!("flinkops_session={session}; flinkops_csrf={csrf}");
+
+    // 伪造 Bearer（Token 不存在）→ 既不免 RBAC（viewer 不能造 Token），也不免 CSRF
+    let resp = app
+        .clone()
+        .oneshot(json_req_with_headers(
+            "POST",
+            "/api/tokens",
+            r#"{"name":"pwn","scopes":["admin"],"allowNamespaces":["*"]}"#,
+            Some(&cookies),
+            None, // 故意不带 CSRF：也不该因为 Bearer 形状而放过
+            &[("authorization", "Bearer fko_pat_fake_secret")],
+        ))
+        .await
+        .unwrap();
+    assert!(
+        resp.status() == StatusCode::FORBIDDEN || resp.status() == StatusCode::UNAUTHORIZED,
+        "伪造 Bearer 不得提权，实际 {}",
+        resp.status()
+    );
+
+    // 带上 CSRF 也不能提权：RBAC 仍然要拦（viewer 不是 admin）
+    let resp = app
+        .oneshot(json_req_with_headers(
+            "POST",
+            "/api/tokens",
+            r#"{"name":"pwn2","scopes":["admin"],"allowNamespaces":["*"]}"#,
+            Some(&cookies),
+            Some(&csrf),
+            &[("authorization", "Bearer fko_pat_fake_secret")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "viewer + 假 Bearer 仍应 403"
+    );
 }

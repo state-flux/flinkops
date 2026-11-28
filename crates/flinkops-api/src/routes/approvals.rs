@@ -35,21 +35,30 @@ pub async fn list(
     u: AuthUser,
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<Value>> {
-    let AuthUser { .. } = u;
+    let AuthUser { headers, .. } = u;
+    // 审批列表含"谁要删哪个作业"：平台级信息，只有 admin 能看
+    st.require_admin(&headers).await.map_err(ApiError)?;
     let items: Vec<Value> = st
         .store
         .list_mcp_approvals(q.status.as_deref())
         .await?
         .into_iter()
         .map(|a| {
+            let expired =
+                a.status == "pending" && crate::mcp_guard::approval_expired(&a.created_at);
             json!({
                 "id": a.id,
                 "tool": a.tool,
+                "action": a.tool,
                 "target": a.target,
                 "argsHash": a.args_hash,
+                // 来源：mcp（机器 Token）| web（浏览器会话）
+                "channel": a.channel,
+                "risk": crate::approval::risk_of(&a.tool),
                 "actor": a.actor,
                 "tokenId": a.token_id,
                 "status": a.status,
+                "expired": expired,
                 "createdAt": a.created_at,
                 "decidedAt": a.decided_at,
                 "decidedBy": a.decided_by,
@@ -66,20 +75,27 @@ pub async fn decide(
     Path(id): Path<String>,
     Json(req): Json<Decision>,
 ) -> ApiResult<Json<Value>> {
-    let AuthUser { user, .. } = u;
+    let AuthUser { user, headers, .. } = u;
     let _w = w;
 
-    if st.store.get_mcp_approval(&id).await?.is_none() {
-        return Err(ApiError(Error::NotFound(format!("审批 {id} 不存在"))));
+    // 审批必须来自**人工会话**：机器 Token 能自己发起高危动作、又能自己批自己的，
+    // 这道闸门就只剩一次往返的成本（security-audit 的 critical 项）。
+    if crate::mcp_guard::is_mcp(&headers) {
+        return Err(ApiError(Error::Forbidden(
+            "审批必须由浏览器会话中的人工完成，不接受 API Token（否则机器可自批自的高危操作）"
+                .into(),
+        )));
     }
+
+    let Some(approval) = st.store.get_mcp_approval(&id).await? else {
+        return Err(ApiError(Error::NotFound(format!("审批 {id} 不存在"))));
+    };
     // 超过窗口就不再受理：避免"放着不管，第二天点批准"
-    if let Some(a) = st.store.get_mcp_approval(&id).await? {
-        if a.status == "pending" && crate::mcp_guard::approval_expired(&a.created_at) {
-            return Err(ApiError(Error::Conflict(format!(
-                "该审批已超过 {}s 窗口，请让发起方重新调用",
-                crate::mcp_guard::APPROVAL_TTL_SECS
-            ))));
-        }
+    if approval.status == "pending" && crate::mcp_guard::approval_expired(&approval.created_at) {
+        return Err(ApiError(Error::Conflict(format!(
+            "该审批已超过 {}s 窗口，请让发起方重新调用",
+            crate::mcp_guard::APPROVAL_TTL_SECS
+        ))));
     }
     let approve = match req.decision.as_str() {
         "approve" => true,
@@ -90,6 +106,27 @@ pub async fn decide(
             ))))
         }
     };
+
+    // 自己批自己：默认允许但明确标记（单账号安装下禁止自审等于把高危动作锁死），
+    // `FLINKOPS_APPROVAL_SELF=forbid` 时才是真的职责分离。
+    let self_approved = approve && approval.actor == user;
+    if self_approved && !st.cfg.approval_self {
+        st.audit(
+            &user,
+            "approval.decide",
+            &id,
+            "",
+            "",
+            "denied",
+            Some("self_approval_forbidden".into()),
+            None,
+        );
+        return Err(ApiError(Error::Forbidden(format!(
+            "不能审批自己发起的变更（{id} 由 {user} 发起）；需要另一个管理员批准，\
+             或去掉 FLINKOPS_APPROVAL_SELF=forbid"
+        ))));
+    }
+
     let mut token: Option<String> = None;
     let ok = if approve {
         let raw = format!("apv_{}", uuid::Uuid::new_v4().simple());
@@ -111,7 +148,10 @@ pub async fn decide(
         "",
         "",
         if ok { "ok" } else { "denied" },
-        Some(req.decision.clone()),
+        Some(format!(
+            "{} channel={} selfApproved={self_approved}",
+            req.decision, approval.channel
+        )),
         None,
     );
     if !ok {
@@ -125,13 +165,21 @@ pub async fn decide(
             "id": id,
             "decision": req.decision,
             "by": user,
+            "selfApproved": self_approved,
         })
         .to_string(),
     );
     Ok(Json(json!({
         "ok": true,
         "approvalToken": token,
-        "note": if approve { "把 approvalToken 放进 X-FlinkOps-Approval 头重试，一次有效" } else { "已拒绝" },
+        "channel": approval.channel,
+        "selfApproved": self_approved,
+        "note": match (approve, approval.channel.as_str()) {
+            (false, _) => "已拒绝".to_string(),
+            // Web 通道不需要把 token 抄给谁：批准后由发起人重放同一个请求即可
+            (true, "web") => "已批准：发起人重新点一次同一个操作即可（动作/参数/目标必须完全一致，一次有效）".to_string(),
+            (true, _) => "把 approvalToken 放进 X-FlinkOps-Approval 头重试，一次有效".to_string(),
+        },
     })))
 }
 

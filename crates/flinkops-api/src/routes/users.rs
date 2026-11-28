@@ -18,7 +18,7 @@ pub struct UpsertBody {
     /// 新建必填；修改时留空表示不改密码
     #[serde(default)]
     pub password: Option<String>,
-    /// admin | operator | viewer
+    /// viewer | operator | releaser | admin（动作级别见 state.rs 的 Action）
     pub role: String,
     #[serde(default)]
     pub allow_ns: Vec<String>,
@@ -52,9 +52,9 @@ pub async fn save(
     if username.is_empty() {
         return Err(ApiError(Error::BadRequest("username 不能为空".into())));
     }
-    if !["admin", "operator", "viewer"].contains(&body.role.as_str()) {
+    if !["admin", "operator", "releaser", "viewer"].contains(&body.role.as_str()) {
         return Err(ApiError(Error::BadRequest(
-            "role 只能是 admin / operator / viewer".into(),
+            "role 只能是 viewer / operator / releaser / admin".into(),
         )));
     }
     let existing = st.store.get_user(&username).await?;

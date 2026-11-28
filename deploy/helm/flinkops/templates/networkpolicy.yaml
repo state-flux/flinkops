@@ -1,0 +1,56 @@
+{{- /*
+  平台自身的 NetworkPolicy（security-audit 项）：
+  默认拒绝所有入站，只放行"入口来源"（Ingress controller / 指定 CIDR）到 http 端口；
+  出方向放行 DNS + apiserver（443）+ 元数据库，其余拒绝。
+  没有这条时，集群内任意 Pod 都能直接打控制面 API。
+*/ -}}
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "flinkops.fullname" . }}
+  labels:
+    {{- include "flinkops.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "flinkops.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        {{- with .Values.networkPolicy.ingressFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- else }}
+        # 默认只允许同命名空间的 Ingress controller（部署时请按实际 label 调整）
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+        {{- end }}
+      ports:
+        - { protocol: TCP, port: {{ .Values.service.port }} }
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # apiserver（集群内地址，或 external 模式下的 CIDR）
+    - to:
+        {{- toYaml .Values.networkPolicy.apiServerTo | nindent 8 }}
+      ports:
+        - { protocol: TCP, port: 443 }
+        {{- if .Values.networkPolicy.apiServerPort }}
+        - { protocol: TCP, port: {{ .Values.networkPolicy.apiServerPort }} }
+        {{- end }}
+    # 元数据库（非 sqlite 时）
+    {{- with .Values.networkPolicy.databaseTo }}
+    - to:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - { protocol: TCP, port: {{ $.Values.networkPolicy.databasePort | default 5432 }} }
+    {{- end }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

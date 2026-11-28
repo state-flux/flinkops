@@ -8,7 +8,7 @@ import Tabs from "../components/Tabs.vue";
 import DataTable from "../components/DataTable.vue";
 import Badge from "../components/Badge.vue";
 import Modal from "../components/Modal.vue";
-import { jobs, prom } from "../api/client";
+import { ApiError, jobs, prom, request } from "../api/client";
 import { useCurrentCluster } from "../lib/currentCluster";
 import { isRisk, isSuspended } from "../lib/jobFilters";
 import { useWritable } from "../lib/session";
@@ -49,6 +49,25 @@ function onMenuKey(e: KeyboardEvent) {
 }
 
 const list = useQuery({ queryKey: ["jobs"], queryFn: () => jobs.list(), refetchInterval: 30_000 });
+
+// 漂移列表视图（2.5）：批量扫描 spec vs operator 记录的 lastReconciledSpec。
+// 后端并发 8 + 60s 缓存，这里只在挂载/手动刷新时拉一次，不跟着 30s 轮询。
+const driftOpen = ref(false);
+const drift = useQuery({
+  queryKey: ["drift-scan"],
+  queryFn: () =>
+    request<{
+      scanned: number;
+      checked: number;
+      driftedCount: number;
+      drifted: { job: string; name: string; cluster: string; namespace: string; fields: { path?: string }[] }[];
+      unknown: string[];
+      skipped: string[];
+      note: string;
+    }>("/api/drift"),
+  refetchInterval: 120_000,
+});
+const driftCount = computed(() => drift.data?.value?.driftedCount ?? 0);
 const sync = useMutation({
   mutationFn: () => jobs.list({ refresh: true }),
   onSuccess: () => qc.invalidateQueries({ queryKey: ["jobs"] }),
@@ -131,7 +150,9 @@ const runtime = (startedAt?: string) => {
   if (s < 86400) return `${(s / 3600).toFixed(1)}h`;
   return `${(s / 86400).toFixed(1)}d`;
 };
-const bpText = (ms: number) => (ms > 500 ? "HIGH" : ms > 100 ? "MED" : ms > 0 ? "LOW" : "—");
+// null = 还没采到（不是 0）：显示"—"，不要显示 LOW
+const bpText = (ms: number | null) =>
+  ms == null || !Number.isFinite(ms) ? "—" : ms > 500 ? "HIGH" : ms > 100 ? "MED" : ms > 0 ? "LOW" : "—";
 // DataTable 的 row 是 Record<string, unknown>，模板里统一走这两个窄化函数
 const fmtThr = (v: unknown) => {
   const n = Number(v);
@@ -175,15 +196,31 @@ const rows = computed(() =>
     .filter((j) =>
       kw.value ? `${j.namespace}/${j.name}`.toLowerCase().includes(kw.value.toLowerCase()) : true,
     )
-    .map((j) => ({
-      ...j,
-      // 唯一键：同名作业可能分布在多个 namespace / cluster
-      key: key(j),
-      slotText: `${j.taskManagerReplicas ?? "—"} × ${j.slotsPerTm ?? "—"}`,
-      thr: j.jobId ? (rt.data?.value?.thr.get(j.jobId) ?? NaN) : NaN,
-      bp: j.jobId ? (rt.data?.value?.bp.get(j.jobId) ?? 0) : 0,
-      runtime: runtime(j.startedAt),
-    })),
+    .map((j) => {
+      // 吞吐/背压：**没采到就用 null，不要用 NaN**。
+      // NaN 会让比较器算出 NaN（`typeof NaN === "number"`），
+      // 于是排序结果变成任意顺序——这就是"吞吐排序坏了"的原因。
+      const thrRaw = j.jobId ? rt.data?.value?.thr.get(j.jobId) : undefined;
+      const bpRaw = j.jobId ? rt.data?.value?.bp.get(j.jobId) : undefined;
+      const secs = j.startedAt
+        ? Math.max(0, (Date.now() - new Date(j.startedAt).getTime()) / 1000)
+        : null;
+      return {
+        ...j,
+        // 唯一键：同名作业可能分布在多个 namespace / cluster
+        key: key(j),
+        slotText: `${j.taskManagerReplicas ?? "—"} × ${j.slotsPerTm ?? "—"}`,
+        thr: thrRaw == null || !Number.isFinite(thrRaw) ? null : thrRaw,
+        bp: bpRaw == null || !Number.isFinite(bpRaw) ? null : bpRaw,
+        runtime: runtime(j.startedAt),
+        runtimeSecs: secs != null && Number.isFinite(secs) ? secs : null,
+        // `v1_19` → 119，直接比字符串会得出 v1_9 > v1_19
+        flinkSort: (() => {
+          const m = /^v(\d+)_(\d+)/.exec(String(j.flinkVersion ?? ""));
+          return m ? Number(m[1]) * 1000 + Number(m[2]) : null;
+        })(),
+      };
+    }),
 );
 
 const tabs = computed(() => [
@@ -277,7 +314,21 @@ async function confirmDelete() {
   }
   busy.value = true;
   try {
-    await jobs.remove(j.cluster, j.namespace, j.name);
+    try {
+      await jobs.remove(j.cluster, j.namespace, j.name);
+    } catch (e) {
+      // 状态守卫：作业还有没落盘的状态（或没打过快照）→ 明确确认后才带 force 重试
+      const err = e as ApiError;
+      if (err.code !== "state_loss_risk") throw e;
+      busy.value = false;
+      const ok = await confirmDialog({
+        message: `${err.stateLossReason ?? err.message}\n\n确认丢弃状态并继续删除？`,
+        danger: true,
+      });
+      if (!ok) return;
+      busy.value = true;
+      await jobs.remove(j.cluster, j.namespace, j.name, true);
+    }
     notify(t("jobs.deleted", { name: j.name }), "ok");
     delOpen.value = false;
     await qc.invalidateQueries({ queryKey: ["jobs"] });
@@ -378,13 +429,30 @@ const columns = computed(() => [
   { key: "state", label: t("jobs.col.state") },
   { key: "thr", label: t("jobs.col.throughput"), align: "right" as const },
   { key: "bp", label: t("jobs.col.backpressure"), align: "right" as const },
-  { key: "runtime", label: t("jobs.col.runtime"), align: "right" as const },
-  { key: "parallelism", label: t("jobs.col.parallelism"), align: "right" as const },
+  // 显示是 `392.8d` 这种格式串，排序必须用秒数
+  {
+    key: "runtime",
+    label: t("jobs.col.runtime"),
+    align: "right" as const,
+    sortValue: (r: Record<string, unknown>) => (r.runtimeSecs as number | null) ?? null,
+  },
+  {
+    key: "parallelism",
+    label: t("jobs.col.parallelism"),
+    align: "right" as const,
+    sortValue: (r: Record<string, unknown>) => (r.parallelism as number | null) ?? null,
+  },
   { key: "slotText", label: t("jobs.col.slots"), align: "right" as const, sortable: false },
   { key: "image", label: t("jobs.col.image"), align: "left" as const, sortable: false },
   { key: "res", label: t("jobs.col.resources"), align: "left" as const, sortable: false },
   { key: "par", label: t("jobs.col.parallelismActual"), align: "right" as const, sortable: false },
-  { key: "flinkVersion", label: "Flink", align: "right" as const },
+  {
+    key: "flinkVersion",
+    label: "Flink",
+    align: "right" as const,
+    // `v1_9` vs `v1_19`：字符串比较会反过来，用 (major, minor) 数值排
+    sortValue: (r: Record<string, unknown>) => (r.flinkSort as number | null) ?? null,
+  },
   { key: "op", label: t("jobs.col.actions"), align: "right" as const, sortable: false },
 ]);
 </script>
@@ -398,6 +466,19 @@ const columns = computed(() => [
       {{ t("jobs.staleIndex", { sec: staleIndex, asOf: indexAsOf }) }}
     </p>
     <template #actions>
+      <button
+        v-if="drift.data?.value"
+        class="rounded-lg border px-2.5 py-1 text-xs"
+        :class="
+          driftCount > 0
+            ? 'border-warn/50 bg-warn/10 text-warn hover:bg-warn/20'
+            : 'border-line bg-surface-2 hover:border-primary/50'
+        "
+        :title="t('jobs.driftTip')"
+        @click="driftOpen = !driftOpen"
+      >
+        {{ driftCount > 0 ? t("jobs.driftN", { n: driftCount }) : t("jobs.driftNone") }}
+      </button>
       <button
         class="rounded-lg border border-line bg-surface-2 px-2.5 py-1 text-xs hover:border-primary/50"
         @click="exportCsv"
@@ -420,6 +501,40 @@ const columns = computed(() => [
       </button>
     </template>
   </PageHead>
+
+  <!-- 漂移列表（2.5）：spec 与 operator 记录的 lastReconciledSpec 不一致 = 有人绕过平台改过 -->
+  <div
+    v-if="driftOpen && drift.data?.value"
+    class="mb-3 rounded-xl border border-warn/40 bg-warn/5 p-3 text-xs"
+  >
+    <div class="flex flex-wrap items-center gap-2">
+      <strong class="text-warn">{{ t("jobs.driftTitle") }}</strong>
+      <span class="text-fg-2">
+        {{ t("jobs.driftScanned", { n: drift.data.value.checked, all: drift.data.value.scanned })
+        }}{{ drift.data.value.unknown.length ? t("jobs.driftUnknownN", { n: drift.data.value.unknown.length }) : "" }}
+      </span>
+      <button class="ml-auto text-fg-2 hover:text-primary" @click="driftOpen = false">
+        {{ t("common.collapse") }}
+      </button>
+    </div>
+    <ul class="mt-2 flex flex-col gap-1">
+      <li v-for="d in drift.data.value.drifted" :key="d.job" class="flex flex-wrap items-baseline gap-2">
+        <a class="text-fg-1 hover:text-primary" :href="`/jobs/${d.cluster}/${d.namespace}/${d.name}`">{{
+          d.name
+        }}</a>
+        <span class="text-3xs text-fg-2">{{ d.cluster }}/{{ d.namespace }}</span>
+        <code
+          v-for="f in d.fields.slice(0, 3)"
+          :key="String(f.path)"
+          class="rounded border border-line bg-surface-2 px-1 font-mono text-3xs"
+          >{{ f.path }}</code
+        >
+        <span v-if="d.fields.length > 3" class="text-3xs text-fg-2">+{{ d.fields.length - 3 }}</span>
+      </li>
+      <li v-if="!drift.data.value.drifted.length" class="text-fg-2">{{ t("jobs.driftClean") }}</li>
+    </ul>
+    <p v-if="drift.data.value.note" class="mt-2 text-3xs text-fg-2">{{ drift.data.value.note }}</p>
+  </div>
 
   <div class="mb-2 flex flex-wrap items-center gap-2 text-xs">
     <select v-model="ns" class="rounded-lg border border-line bg-surface-2 px-2 py-1">
@@ -648,18 +763,12 @@ const columns = computed(() => [
       <div class="mt-0.5 font-mono text-3xs text-fg-2">{{ row.cluster }} / {{ row.namespace }}</div>
       <div class="mt-2 grid grid-cols-2 gap-1 text-2xs">
         <div class="flex justify-between">
-          <span class="text-fg-2">{{ t("jobs.col.throughput") }}</span><span class="font-mono">{{
-            Number.isFinite(row.thr)
-              ? row.thr >= 1000
-                ? (row.thr / 1000).toFixed(1) + "K"
-                : String(Math.round(row.thr))
-              : "—"
-          }}</span>
+          <span class="text-fg-2">{{ t("jobs.col.throughput") }}</span
+          ><span class="font-mono">{{ fmtThr(row.thr) }}</span>
         </div>
         <div class="flex justify-between">
-          <span class="text-fg-2">{{ t("jobs.col.backpressure") }}</span><span class="font-mono">{{
-            bpText(row.bp)
-          }}</span>
+          <span class="text-fg-2">{{ t("jobs.col.backpressure") }}</span
+          ><span class="font-mono">{{ bpText(row.bp) }}</span>
         </div>
         <div class="flex justify-between">
           <span class="text-fg-2">{{ t("jobs.col.parallelism") }}</span><span class="font-mono">{{

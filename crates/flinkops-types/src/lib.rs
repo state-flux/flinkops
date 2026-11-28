@@ -1,4 +1,4 @@
-﻿//! Shared domain types for FlinkOps.
+//! Shared domain types for FlinkOps.
 //!
 //! 设计要点：
 //! - 所有 DTO 都是 `camelCase`，直接给前端用，避免在 API 层做字段名转换。
@@ -357,6 +357,214 @@ pub struct JobDetail {
     pub savepoint: SavepointView,
     pub task_manager: TaskManagerView,
     pub cluster_info: BTreeMap<String, String>,
+    /// 流语义健康报告（checkpoint / 重启 / 背压 / 水位线 / 倾斜的复合判定）。
+    ///
+    /// 与 `health` 的区别：`health` 只是**对象状态**（RUNNING 就绿），
+    /// 这份报告回答的是"作业到底行不行、为什么不行"。
+    /// REST 不可达时 `degraded` 说明原因，级别仍按状态给出（不可观测≠不健康）。
+    #[serde(default)]
+    pub health_report: Option<HealthReport>,
+    /// 该作业的 Flink 版本 + 集群 CRD 下，哪些入口真的可用（见 `flinkops_core::compat`）
+    #[serde(default)]
+    pub features: Vec<FeatureState>,
+    /// 语义体检：exactly-once 吗？故障会丢多少？从哪里恢复？（见 `flinkops_core::semantics`）
+    #[serde(default)]
+    pub semantics: Option<SemanticsSummary>,
+}
+
+// ---------------------------------------------------------------- health
+
+/// 一条健康原因。`code` 是语言中立的机读码，`message` 给人看。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthReason {
+    /// CKPT_FAILING / CKPT_STALE / RESTART_LOOP / BACKPRESSURE_SATURATED /
+    /// DATA_SKEW / WM_STALLED / SLOTS_SHORT / NOT_RUNNING / METRICS_UNAVAILABLE
+    pub code: String,
+    /// critical | warn | info
+    pub severity: String,
+    pub message: String,
+    /// 触发这条原因时的观测值（秒 / 比例 / 次数），给前端做阈值说明
+    #[serde(default)]
+    pub observed: Option<f64>,
+}
+
+/// 作业健康报告：`level` 与列表里的绿黄红同义，`reasons` 解释为什么。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthReport {
+    /// green | yellow | red
+    pub level: String,
+    /// 0–100，扣分制；仅用于排序/趋势，不参与级别判定
+    pub score: i64,
+    pub reasons: Vec<HealthReason>,
+    /// 数据不足的原因（例如 JM REST 不可达）；非空时 level 仍按状态给出
+    #[serde(default)]
+    pub degraded: Option<String>,
+    pub evaluated_at: String,
+}
+
+// ---------------------------------------------------------------- compat
+
+/// 一条特性在某版本/某集群下的可用性（见 `flinkops_core::compat`）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureState {
+    /// 机读 id：sql_gateway / async_profiler / snapshot_crd …
+    pub id: String,
+    pub label: String,
+    pub available: bool,
+    /// 不可用的原因（含该特性的说明），可直接展示
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+// ---------------------------------------------------------------- scheduling
+
+/// 调度视图：三层 podTemplate 的关键字段摊平（见 `flinkops_core::scheduling`）。
+///
+/// 刻意不含 env 的取值：只给 `{name, from}`，`from` = plain/secret/configMap/other。
+/// 原来"整段屏蔽 podTemplate"就是因为这里会带出 AK/SK。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulingView {
+    pub base: Value,
+    pub job_manager: Value,
+    pub task_manager: Value,
+    /// 允许写入的字段名（前端据此渲染可编辑项）
+    #[serde(default)]
+    pub allowed_fields: Vec<String>,
+}
+
+// ---------------------------------------------------------------- semantics
+
+/// 语义体检结果（见 `flinkops_core::semantics`）：这个作业到底给了什么保证。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticsSummary {
+    /// 例如 `EXACTLY_ONCE（端到端仍取决于 sink）` / `未开启（无 checkpoint）`
+    pub checkpointing: String,
+    pub checkpoint_interval_secs: Option<f64>,
+    /// 最坏情况下会丢多久的数据（秒）
+    pub max_rpo_secs: Option<f64>,
+    pub upgrade_mode: String,
+    /// 故障后从哪里恢复
+    pub restore_point: String,
+    /// 中性说明（给人读的一句话）
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// 缺口：不改变"它是合法配置"，但会让人误判语义
+    #[serde(default)]
+    pub gaps: Vec<String>,
+}
+
+// ---------------------------------------------------------------- cost
+
+/// 单价表：调用方给，平台不猜（云按需 / 包年包月 / 自建折算）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PriceTable {
+    /// 每核每月（元）
+    pub cpu_core_month: f64,
+    /// 每 GiB 每月（元）
+    pub mem_gib_month: f64,
+    /// 每 GB 每月（对象存储，用于快照/checkpoint 估算，缺省 0 = 不算）
+    #[serde(default)]
+    pub storage_gb_month: f64,
+    /// 币种符号（仅展示）
+    #[serde(default = "default_currency")]
+    pub currency: String,
+}
+
+fn default_currency() -> String {
+    "¥".to_string()
+}
+
+impl Default for PriceTable {
+    /// 默认值只是**占位**：真实单价必须由使用方按自己的账单填。
+    fn default() -> Self {
+        Self {
+            cpu_core_month: 100.0,
+            mem_gib_month: 20.0,
+            storage_gb_month: 0.0,
+            currency: default_currency(),
+        }
+    }
+}
+
+/// 一个作业的成本输入（API 层从作业索引组装）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct JobCostRow {
+    pub cluster: String,
+    pub namespace: String,
+    pub name: String,
+    pub state: String,
+    #[serde(default)]
+    pub jm_cpu: f64,
+    #[serde(default)]
+    pub jm_mem_gib: f64,
+    #[serde(default)]
+    pub tm_cpu: f64,
+    #[serde(default)]
+    pub tm_replicas: i64,
+    #[serde(default)]
+    pub tm_mem_gib: f64,
+    #[serde(default)]
+    pub slots_total: Option<i64>,
+    /// 已占用槽位（来自 job 图实际并行度；采不到就是 None）
+    #[serde(default)]
+    pub slots_used: Option<i64>,
+}
+
+impl JobCostRow {
+    /// 总核数 = JM + TM×副本。
+    pub fn cpu_cores(&self) -> f64 {
+        self.jm_cpu + self.tm_cpu * self.tm_replicas.max(0) as f64
+    }
+    /// 总内存 GiB = JM + TM×副本。
+    pub fn mem_gib(&self) -> f64 {
+        self.jm_mem_gib + self.tm_mem_gib * self.tm_replicas.max(0) as f64
+    }
+}
+
+/// 成本汇总。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CostSummary {
+    pub total_monthly: f64,
+    pub total_cpu_cores: f64,
+    pub total_mem_gib: f64,
+    /// 超配金额：按槽位占用率估算的"用不上但仍占着"的部分
+    pub overprovision_monthly: f64,
+    /// 参与计费的作业数
+    #[serde(default)]
+    pub billed_jobs: i64,
+    /// 其中**有槽位数据**、被纳入超配估算的作业数。
+    ///
+    /// 没有它的话，"超配 ¥0"看起来像"没有浪费"，实际可能是"一个都没采到"。
+    #[serde(default)]
+    pub overprovision_jobs: i64,
+    pub by_cluster: BTreeMap<String, f64>,
+    pub by_namespace: BTreeMap<String, f64>,
+    /// 最贵的 10 个（作业 + 月成本）
+    pub top_jobs: Vec<(JobCostRow, f64)>,
+    /// 闲置清单（没在跑 / 一个槽位都没占）
+    pub idle_jobs: Vec<JobCostRow>,
+    pub price: PriceTable,
+    pub hours_per_month: f64,
+}
+
+// ---------------------------------------------------------------- drift
+
+/// 漂移报告（spec vs operator 记录的 lastReconciledSpec）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriftReport {
+    pub drifted: bool,
+    pub fields: Vec<SpecDiff>,
+    pub current_digest: String,
+    pub reconciled_digest: String,
 }
 
 // ---------------------------------------------------------------- metrics
@@ -412,7 +620,11 @@ pub struct Finding {
 }
 
 impl Finding {
-    pub fn error(code: &str, path: &str, message: impl Into<String>) -> Self {
+    pub fn error(
+        code: impl Into<String>,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             severity: Severity::Error,
             code: code.into(),
@@ -420,7 +632,11 @@ impl Finding {
             message: message.into(),
         }
     }
-    pub fn warn(code: &str, path: &str, message: impl Into<String>) -> Self {
+    pub fn warn(
+        code: impl Into<String>,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             severity: Severity::Warn,
             code: code.into(),
@@ -428,7 +644,11 @@ impl Finding {
             message: message.into(),
         }
     }
-    pub fn info(code: &str, path: &str, message: impl Into<String>) -> Self {
+    pub fn info(
+        code: impl Into<String>,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             severity: Severity::Info,
             code: code.into(),

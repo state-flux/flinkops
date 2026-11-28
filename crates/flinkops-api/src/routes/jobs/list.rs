@@ -184,6 +184,17 @@ pub async fn detail(
     let (_kind, obj) = c.get_any(&ns, &name).await?;
     let mut d = crd::detail(&cluster, &obj);
 
+    // 健康判定的输入：先只放 CRD 能给的部分（后端状态、并行度、槽位、checkpoint 间隔），
+    // REST 采到的东西下面陆续补。
+    let mut health_in = core::HealthInputs {
+        state: d.summary.state.clone(),
+        lifecycle: d.summary.lifecycle_state.clone(),
+        parallelism: d.summary.parallelism,
+        slots_total: slots_total(&obj),
+        ckpt_interval_secs: ckpt_interval_secs(&obj),
+        ..Default::default()
+    };
+
     // checkpoint 计数 CRD 里没有 → 用 REST 补；失败保持 0，但 detail 仍然可用
     if let Some(job_id) = d.summary.job_id.clone() {
         // 注意：作业被挂起后 JM Service 会被删，`rest_for` 会直接失败。
@@ -191,24 +202,24 @@ pub async fn detail(
         // 否则页面上并行度/镜像/JAR/upgradeMode 全变 "—"（实测挂起后即如此）。
         match st.rest_for(&cluster, &ns, &name).await {
             Ok(rest) => {
-                match rest.checkpoints(&job_id).await {
-                    Ok(v) => {
-                        if let Some(counts) = v.get("counts") {
-                            d.checkpoint.completed = counts
-                                .get("completed")
-                                .and_then(|x| x.as_i64())
-                                .unwrap_or(0);
-                            d.checkpoint.failed =
-                                counts.get("failed").and_then(|x| x.as_i64()).unwrap_or(0);
-                            d.checkpoint.restored =
-                                counts.get("restored").and_then(|x| x.as_i64()).unwrap_or(0);
-                            d.checkpoint.in_progress = counts
-                                .get("in_progress")
-                                .and_then(|x| x.as_i64())
-                                .unwrap_or(0);
-                        }
+                match rest.checkpoints_report(&job_id).await {
+                    Ok(rep) => {
+                        d.checkpoint.completed = rep.completed;
+                        d.checkpoint.failed = rep.failed;
+                        d.checkpoint.restored = rep.restored;
+                        d.checkpoint.in_progress = rep.in_progress;
+                        health_in.rest_ok = true;
+                        health_in.ckpt_completed = Some(rep.completed);
+                        health_in.ckpt_failed = Some(rep.failed);
+                        health_in.ckpt_consecutive_failures = Some(rep.consecutive_failures);
+                        health_in.ckpt_age_secs =
+                            rep.last_completed_age_secs(chrono::Utc::now().timestamp_millis());
                     }
                     Err(e) => warn!(job = %name, error = %e, "checkpoint stats unavailable"),
+                }
+                // fullRestarts：崩溃循环的唯一直接证据（CRD 里没有）
+                if let Ok(m) = rest.metrics(&job_id, &["fullRestarts"]).await {
+                    health_in.full_restarts = m.get("fullRestarts").map(|v| *v as i64);
                 }
                 // 实际并行度：spec 只写了入口算子，job 图才是真的（6 TM × 4 slots = 24）
                 if let Ok(job) = rest.job(&job_id).await {
@@ -224,6 +235,7 @@ pub async fn detail(
                         .unwrap_or(0);
                     if actual > 0 {
                         d.summary.parallelism_actual = Some(actual);
+                        health_in.parallelism = Some(actual);
                         // 列表页也能看到（缓存 10 分钟，避免列表挨个打 JM）
                         st.put_actual_parallelism(&format!("{cluster}/{ns}/{name}"), actual);
                     }
@@ -236,7 +248,382 @@ pub async fn detail(
             ),
         }
     }
+    d.health_report = Some(core::health_report(&health_in, &now_rfc3339()));
+    // 兼容矩阵：前端据此灰化「火焰图 / 快照 / 蓝绿」等入口
+    let kinds = st.cluster_kinds(&cluster).await;
+    d.features = core::compat::evaluate(d.summary.flink_version.as_deref(), &kinds);
+    // 语义体检：exactly-once / RPO / 恢复点（纯配置推导，不需要 REST）
+    d.semantics = Some(core::semantics::summarize(&spec_of(&obj)));
     Ok(Json(d))
+}
+
+/// 取 spec（`JobDetail` 里的 `spec.raw` 已经是打码后的，但语义体检要原始 flinkConfiguration——
+/// 那里没有凭据，只有 checkpoint / HA / backend 这类键）。
+fn spec_of(obj: &Value) -> Value {
+    obj.get("spec").cloned().unwrap_or(Value::Null)
+}
+
+/// GET /api/jobs/{c}/{ns}/{n}/checkpoints?limit=50 —— checkpoint 时间线
+///
+/// 事故复盘要的是"故障那 40 分钟里一次都没成功"这种证据，`counts` 给不了。
+/// 这里给最近 N 条（默认 50）的 id / 状态 / 耗时 / 大小 / 失败原因 + **归因分类**，
+/// 前端直接画时间线，不用自己解析 Flink 的 failure_message。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointQuery {
+    pub limit: Option<usize>,
+}
+
+pub async fn checkpoints(
+    State(st): State<Arc<AppState>>,
+    u: AuthUser,
+    j: JobTarget,
+    Query(q): Query<CheckpointQuery>,
+) -> ApiResult<Json<Value>> {
+    let AuthUser { headers, .. } = u;
+    let JobTarget { cluster, ns, name } = j;
+    crate::mcp_guard::check_job_scope(&st, &headers, &ns, &name)
+        .await
+        .map_err(ApiError)?;
+    let obj = st
+        .cluster(&cluster)
+        .await?
+        .get_raw(crd::KIND_DEPLOYMENT, &ns, &name)
+        .await?;
+    let job_id = crd::s(&obj, &["status", "jobStatus", "jobId"])
+        .ok_or_else(|| ApiError(Error::Conflict(format!("{name} 还没有 JobID"))))?;
+    let rest = st.rest_for(&cluster, &ns, &name).await?;
+    let report = rest.checkpoints_report(&job_id).await?;
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+
+    let timeline: Vec<Value> = report
+        .tail(limit)
+        .into_iter()
+        .map(|mut e| {
+            // 归因放在 API 层（core 不依赖 flink-rest，反之亦然）
+            let class = e.failure_message.as_deref().map(|m| {
+                let c = core::classify_checkpoint_failure(m);
+                json!({ "class": c.code(), "hint": c.hint() })
+            });
+            e.failure_class = class
+                .as_ref()
+                .and_then(|c| c["class"].as_str())
+                .map(str::to_string);
+            let mut v = json!(e);
+            if let (Some(obj), Some(c)) = (v.as_object_mut(), class) {
+                obj.insert("failure".into(), c);
+            }
+            v
+        })
+        .collect();
+
+    let last_failure = report.last_failure_message.as_deref().map(|m| {
+        let c = core::classify_checkpoint_failure(m);
+        json!({
+            "message": m,
+            "class": c.code(),
+            "hint": c.hint(),
+            "at": report.last_failure_ts,
+        })
+    });
+
+    Ok(Json(json!({
+        "jobId": job_id,
+        "counts": {
+            "completed": report.completed,
+            "failed": report.failed,
+            "restored": report.restored,
+            "inProgress": report.in_progress,
+        },
+        "consecutiveFailures": report.consecutive_failures,
+        "lastCompletedAt": report.last_completed_ts,
+        "lastCompletedAgeSecs": report
+            .last_completed_age_secs(chrono::Utc::now().timestamp_millis()),
+        "lastFailure": last_failure,
+        "timeline": timeline,
+        "limit": limit,
+    })))
+}
+
+/// checkpoint 间隔（秒），从作业的 flinkConfiguration 读。
+fn ckpt_interval_secs(obj: &Value) -> Option<f64> {
+    crd::s(
+        obj,
+        &[
+            "spec",
+            "flinkConfiguration",
+            "execution.checkpointing.interval",
+        ],
+    )
+    .and_then(|v| core::parse_duration_secs(&v))
+}
+
+/// 槽位总量 = TM 副本 × 每 TM 槽位。
+fn slots_total(obj: &Value) -> Option<i64> {
+    let per = crd::s(
+        obj,
+        &[
+            "spec",
+            "flinkConfiguration",
+            "taskmanager.numberOfTaskSlots",
+        ],
+    )
+    .and_then(|v| v.trim().parse::<i64>().ok())?;
+    let replicas = crd::i(obj, &["spec", "taskManager", "replicas"])
+        .unwrap_or(1)
+        .max(1);
+    Some(per * replicas)
+}
+
+/// GET /api/jobs/{c}/{ns}/{n}/health —— 流语义健康报告（含背压与倾斜采样）。
+///
+/// 与详情页里那份的差别：这里会真的去采背压与 subtask 分布，代价是多次 JM 请求，
+/// 所以整份结果缓存 60s（`heavy_cache`），并且**所有外部调用失败都只降级不报错**：
+/// 健康检查本身不该成为新的故障点。
+pub async fn health(
+    State(st): State<Arc<AppState>>,
+    u: AuthUser,
+    j: JobTarget,
+) -> ApiResult<Json<HealthReport>> {
+    let AuthUser { headers, .. } = u;
+    let JobTarget { cluster, ns, name } = j;
+    crate::mcp_guard::check_job_scope(&st, &headers, &ns, &name)
+        .await
+        .map_err(ApiError)?;
+    let key = format!("health/{cluster}/{ns}/{name}");
+    if let Some(cached) = st.heavy_get(&key, std::time::Duration::from_secs(60)).await {
+        // 解析失败（老版本写进来的缓存结构）就当没命中，重新算——别把空报告返给前端
+        if let Ok(report) = serde_json::from_value::<HealthReport>(cached.clone()) {
+            return Ok(Json(report));
+        }
+    }
+    // 单飞：多人同时点同一作业时只让一个人真的去采样（背压会打上百次 JM 请求），
+    // 其余等它算完直接读缓存。
+    let lock = st.heavy_lock(&key);
+    let _guard = lock.lock().await;
+    if let Some(cached) = st.heavy_get(&key, std::time::Duration::from_secs(60)).await {
+        if let Ok(report) = serde_json::from_value::<HealthReport>(cached.clone()) {
+            return Ok(Json(report));
+        }
+    }
+
+    let c = st.cluster(&cluster).await?;
+    let (_kind, obj) = c.get_any(&ns, &name).await?;
+    let summary = crd::summary(&cluster, &_kind, &obj);
+    let mut inp = core::HealthInputs {
+        state: summary.state.clone(),
+        lifecycle: summary.lifecycle_state.clone(),
+        parallelism: summary.parallelism,
+        slots_total: slots_total(&obj),
+        ckpt_interval_secs: ckpt_interval_secs(&obj),
+        ..Default::default()
+    };
+
+    if let Some(job_id) = summary.job_id.as_deref() {
+        if let Ok(rest) = st.rest_for(&cluster, &ns, &name).await {
+            if let Ok(rep) = rest.checkpoints_report(job_id).await {
+                inp.rest_ok = true;
+                inp.ckpt_completed = Some(rep.completed);
+                inp.ckpt_failed = Some(rep.failed);
+                inp.ckpt_consecutive_failures = Some(rep.consecutive_failures);
+                inp.ckpt_age_secs =
+                    rep.last_completed_age_secs(chrono::Utc::now().timestamp_millis());
+            }
+            if let Ok(m) = rest
+                .metrics(job_id, &["fullRestarts", "currentInputWatermark"])
+                .await
+            {
+                inp.full_restarts = m.get("fullRestarts").map(|v| *v as i64);
+                // 水位线是按事件时间推进的"数据时间"，和墙上时钟的差 = 滞后。
+                // 空闲 source 会给 Long.MIN_VALUE，必须过滤，否则差值炸成天文数字。
+                if let Some(wm) = m.get("currentInputWatermark").copied() {
+                    let now_ms = chrono::Utc::now().timestamp_millis() as f64;
+                    if wm > 0.0 && wm < now_ms {
+                        let lag = (now_ms - wm) / 1000.0;
+                        if lag < 86_400.0 {
+                            inp.watermark_lag_secs = Some(lag);
+                        }
+                    }
+                }
+            }
+            // 背压 + 倾斜：走与 /backpressure 共享的缓存（同一把单飞锁），
+            // 避免用户开详情页 + 监控页时把 JobManager 采两遍
+            if let Ok(bp) = backpressure_cached(&st, &cluster, &ns, &name, job_id).await {
+                if let Some(r) = bp.get("saturatedRatio").and_then(|v| v.as_f64()) {
+                    inp.backpressure_ratio = Some(r);
+                }
+                inp.skew_ratio = bp.get("skewRatio").and_then(|v| v.as_f64());
+            }
+        }
+    }
+
+    let report = core::health_report(&inp, &now_rfc3339());
+    st.heavy_put(&key, json!(report.clone())).await;
+    Ok(Json(report))
+}
+
+/// 取（或采样）某个作业的全顶点背压结果。
+///
+/// 背压采样会向 JobManager 发上百次请求，所以：
+/// - 结果缓存在 `bp-all/{cluster}/{ns}/{name}` 30s；
+/// - 同一 key 用异步锁单飞，**健康检查与背压接口共用这一把锁与这份缓存**——
+///   否则用户打开详情页（health）+ 切到监控页（backpressure）会把 JM 采两遍。
+async fn backpressure_cached(
+    st: &Arc<AppState>,
+    cluster: &str,
+    ns: &str,
+    name: &str,
+    job_id: &str,
+) -> ApiResult<serde_json::Value> {
+    let key = format!("bp-all/{cluster}/{ns}/{name}");
+    if let Some(v) = st.heavy_get(&key, std::time::Duration::from_secs(30)).await {
+        return Ok(v);
+    }
+    let lock = st.heavy_lock(&key);
+    let _guard = lock.lock().await;
+    if let Some(v) = st.heavy_get(&key, std::time::Duration::from_secs(30)).await {
+        return Ok(v);
+    }
+    let rest = st.rest_for(cluster, ns, name).await?;
+    let sample = sample_backpressure(&rest, job_id).await?;
+    let worst = sample
+        .vertices
+        .first()
+        .cloned()
+        .unwrap_or_else(|| json!({ "vertex": "-", "ratio": 0.0 }));
+    let body = json!({
+        "jobId": job_id,
+        "vertices": sample.vertices,
+        "worst": worst,
+        // 全部 subtask 里"高背压"的占比：健康判定用的就是这个数
+        "saturatedRatio": sample.ratio,
+        // 最宽顶点上 busyTime 的 max/avg（>1.5 视为数据倾斜）
+        "skewRatio": sample.skew,
+        // 倾斜度的口径：busy=真实负载；none=这个集群采不到（不要当成 0）
+        "skewBasis": sample.skew_basis,
+        "note": "Flink 每次采样会请求 100 次任务线程，请以 30–60s 的间隔轮询",
+    });
+    st.heavy_put(&key, body.clone()).await;
+    Ok(body)
+}
+
+/// 全部顶点的背压与倾斜采样结果。
+struct BackpressureSample {
+    ratio: f64,
+    skew: Option<f64>,
+    /// "busy" | "none"：倾斜度来自哪个口径（采不到时明确说，不要伪装成 0）
+    skew_basis: &'static str,
+    vertices: Vec<Value>,
+}
+
+/// 遍历顶点采背压，并对"并行度最大"的顶点做一次 subtask 分布（倾斜）。
+async fn sample_backpressure(
+    rest: &flinkops_flink_rest::FlinkRest,
+    job_id: &str,
+) -> Result<BackpressureSample, Error> {
+    let job = rest.job(job_id).await?;
+    let vertices: Vec<(String, String, i64)> = job
+        .get("vertices")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| {
+                    Some((
+                        v.get("id")?.as_str()?.to_string(),
+                        v.get("name")?.as_str()?.to_string(),
+                        v.get("parallelism").and_then(|p| p.as_i64()).unwrap_or(1),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut total_subtasks = 0.0f64;
+    let mut pressured = 0.0f64;
+    let mut out = Vec::new();
+    let mut widest: Option<(String, i64)> = None;
+    for (vid, vname, parallelism) in &vertices {
+        if widest
+            .as_ref()
+            .map(|(_, p)| parallelism > p)
+            .unwrap_or(true)
+        {
+            widest = Some((vid.clone(), *parallelism));
+        }
+        let Ok(v) = rest.backpressure(job_id, vid).await else {
+            continue;
+        };
+        let subs = v
+            .get("subtasks")
+            .and_then(|s| s.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
+        let n = subs.len() as f64;
+        let high = subs
+            .iter()
+            .filter(|s| {
+                s.get("backpressureLevel")
+                    .and_then(|l| l.as_str())
+                    .map(|l| l.eq_ignore_ascii_case("high"))
+                    .unwrap_or(false)
+            })
+            .count() as f64;
+        if n > 0.0 {
+            total_subtasks += n;
+            pressured += high;
+        }
+        out.push(json!({
+            "vertex": vid,
+            "name": vname,
+            "parallelism": parallelism,
+            "level": v.get("backpressureLevel").cloned().unwrap_or(json!("unknown")),
+            "highSubtasks": high as i64,
+            "subtasks": n as i64,
+            "ratio": if n > 0.0 { high / n } else { 0.0 },
+        }));
+    }
+    out.sort_by(|a, b| {
+        b["ratio"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["ratio"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // 倾斜只看最宽的顶点：并行度 1 的顶点不存在"子任务之间"的差异。
+    //
+    // 真机踩过两次坑：
+    // 1) `subtasks/metrics` 在 Flink 1.15 上返回的是**跨子任务聚合**（min/max/avg/sum），
+    //    不是逐 subtask 的 "0.metric" —— 早期按逐 subtask 解析，倾斜恒为 None；
+    // 2) 该构建上 `busyTimeMsPerSecond` / `numRecordsIn` 的聚合**都返回全 0**
+    //    （作业明明在跑）。所以这里**不拿计数器兜底**：宁可报"没有数据"（skewBasis=none），
+    //    也不要报一个不可复现的 24 倍倾斜把健康作业判红。
+    let (skew, skew_basis) = match widest {
+        Some((vid, p)) if p > 1 => {
+            let s = rest
+                .subtask_stats(job_id, &vid, "busyTimeMsPerSecond")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|st| flinkops_flink_rest::skew_from_stats(&st));
+            match s {
+                Some(v) => (Some(v), "busy"),
+                None => (None, "none"),
+            }
+        }
+        _ => (None, "none"),
+    };
+
+    Ok(BackpressureSample {
+        ratio: if total_subtasks > 0.0 {
+            pressured / total_subtasks
+        } else {
+            0.0
+        },
+        skew,
+        skew_basis,
+        vertices: out,
+    })
 }
 
 // ---------------------------------------------------------------- 实时指标
@@ -530,6 +917,10 @@ async fn job_and_vertex(
 
 /// GET /api/jobs/{c}/{ns}/{n}/backpressure?vertex=&samples=
 ///
+/// 默认**遍历全部顶点**再给出"谁在顶"（改造前只看 `vertices[0]`，
+/// 于是"下游算子背压"在界面上永远看不到）。带 `vertex=` 时退化成单顶点原始响应，
+/// 给 Flink UI 的对照视图用。
+///
 /// 注意：Flink 每次请求会采样 100 次任务线程，**不要高频轮询**（30–60s 一次）。
 pub async fn backpressure(
     State(st): State<Arc<AppState>>,
@@ -542,25 +933,42 @@ pub async fn backpressure(
     crate::mcp_guard::check_job_scope(&st, &headers, &ns, &name)
         .await
         .map_err(ApiError)?;
-    let (job_id, vid) = job_and_vertex(&st, &cluster, &ns, &name, q.vertex.as_deref()).await?;
-    // 背压采样会让 JM 连发 ~100 次请求：30s 内复用结果，避免轮询把 JM 打满
-    let key = format!("bp/{cluster}/{ns}/{name}/{vid}");
-    if let Some(mut cached) = st.heavy_get(&key, std::time::Duration::from_secs(30)).await {
-        if let Some(obj) = cached.as_object_mut() {
-            obj.insert("cached".into(), json!(true));
+
+    // 单顶点模式：保持原有行为（原样透传 + 30s 缓存）
+    if let Some(v) = q.vertex.as_deref().filter(|v| !v.is_empty()) {
+        let (job_id, vid) = job_and_vertex(&st, &cluster, &ns, &name, Some(v)).await?;
+        let key = format!("bp/{cluster}/{ns}/{name}/{vid}");
+        if let Some(mut cached) = st.heavy_get(&key, std::time::Duration::from_secs(30)).await {
+            if let Some(obj) = cached.as_object_mut() {
+                obj.insert("cached".into(), json!(true));
+            }
+            return Ok(Json(cached));
         }
-        return Ok(Json(cached));
+        let rest = st.rest_for(&cluster, &ns, &name).await?;
+        let mut v = rest.backpressure(&job_id, &vid).await?;
+        if let (Some(n), Some(obj)) = (q.samples, v.as_object_mut()) {
+            obj.insert("requestedSamples".into(), json!(n));
+        }
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("vertex".into(), json!(vid));
+        }
+        st.heavy_put(&key, v.clone()).await;
+        return Ok(Json(v));
     }
-    let rest = st.rest_for(&cluster, &ns, &name).await?;
-    let mut v = rest.backpressure(&job_id, &vid).await?;
-    if let (Some(n), Some(obj)) = (q.samples, v.as_object_mut()) {
-        obj.insert("requestedSamples".into(), json!(n));
+
+    // 全顶点模式：走共享缓存 + 单飞（与健康检查共用同一份）
+    let obj = st
+        .cluster(&cluster)
+        .await?
+        .get_raw(crd::KIND_DEPLOYMENT, &ns, &name)
+        .await?;
+    let job_id = crd::s(&obj, &["status", "jobStatus", "jobId"])
+        .ok_or_else(|| ApiError(Error::Conflict(format!("{name} 还没有 JobID"))))?;
+    let mut body = backpressure_cached(&st, &cluster, &ns, &name, &job_id).await?;
+    if let Some(o) = body.as_object_mut() {
+        o.insert("cached".into(), json!(true));
     }
-    if let Some(obj) = v.as_object_mut() {
-        obj.insert("vertex".into(), json!(vid));
-    }
-    st.heavy_put(&key, v.clone()).await;
-    Ok(Json(v))
+    Ok(Json(body))
 }
 
 /// GET /api/jobs/{c}/{ns}/{n}/flamegraph?vertex=&type=FULL

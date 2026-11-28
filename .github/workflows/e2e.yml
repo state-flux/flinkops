@@ -1,0 +1,110 @@
+name: e2e
+
+# 两档：
+#  - http-smoke：不需要浏览器，起平台（无状态 sqlite）后打一遍接口契约链路；
+#  - ui：装 Playwright 后跑真人流程。
+# 集群级（kind）不放这里：它需要 docker-in-docker，单独用 workflow_dispatch 手动触发。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # P0 验收：代码里访问的 K8s 资源必须都在 Helm ClusterRole 里（少给 = 运行期 403）
+  rbac-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: RBAC 与代码对齐
+        run: node scripts/rbac-check.mjs
+  http-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build backend
+        run: cargo build -p flinkops-api --bin flinkops
+
+      - name: Build web
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+
+      # 没有集群也能验证"平台自身"这条链：job 相关的断言会自动跳过（列表为空）。
+      - name: Start platform (stateless)
+        env:
+          FLINKOPS_BIND: 127.0.0.1:8090
+          FLINKOPS_STORE: sqlite:///tmp/flinkops-e2e.db?mode=rwc
+          FLINKOPS_CLUSTERS: "local=incluster"
+          FLINKOPS_WEB_DIR: apps/web/dist
+          FLINKOPS_ADMIN_USER: admin
+          FLINKOPS_ADMIN_PASSWORD: admin
+        run: |
+          ./target/debug/flinkops > /tmp/flinkops.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8090/healthz && break || sleep 1
+          done
+          cat /tmp/flinkops.log
+
+      - name: HTTP E2E
+        env:
+          FLINKOPS_URL: http://127.0.0.1:8090
+          E2E_NO_CLUSTER: "1"
+        run: node e2e/http/smoke.mjs
+
+      - name: Logs on failure
+        if: failure()
+        run: tail -200 /tmp/flinkops.log
+
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build backend + web
+        run: |
+          cargo build -p flinkops-api --bin flinkops
+          cd apps/web && npm ci && npm run build
+
+      - name: Start platform (stateless)
+        env:
+          FLINKOPS_BIND: 127.0.0.1:8090
+          FLINKOPS_STORE: sqlite:///tmp/flinkops-e2e.db?mode=rwc
+          FLINKOPS_CLUSTERS: "local=incluster"
+          FLINKOPS_WEB_DIR: apps/web/dist
+        run: |
+          ./target/debug/flinkops > /tmp/flinkops.log 2>&1 &
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8090/healthz && break || sleep 1; done
+
+      - name: Install Playwright
+        working-directory: e2e
+        run: |
+          npm i
+          npx playwright install --with-deps chromium
+
+      - name: UI E2E（无集群时只跑登录/成本/审计这几页）
+        working-directory: e2e
+        env:
+          E2E_BASE_URL: http://127.0.0.1:8090
+          E2E_NO_CLUSTER: "1"
+        run: npx playwright test --grep-invert "详情|拓扑|调度"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: e2e/playwright-report

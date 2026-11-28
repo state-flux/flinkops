@@ -36,7 +36,8 @@ pub struct LoginThrottle {
 
 /// 会话主体：账号 + 角色 + 命名空间白名单。
 ///
-/// 角色只有三档：admin（全权）/ operator（可写，限定白名单 ns）/ viewer（只读）。
+/// 角色只有四档（从低到高）：viewer（只读）/ operator（可运维：启停、重启、快照、扩容）/
+/// releaser（可发布：换镜像、升级、回滚）/ admin（全权，含删除与平台设置）。
 #[derive(Clone, Debug)]
 pub struct Principal {
     pub user: String,
@@ -44,14 +45,53 @@ pub struct Principal {
     pub allow_ns: Vec<String>,
 }
 
+/// 动作级别：中间件按"路径 → 动作"映射后据此判权。
+///
+/// 为什么不让每个 handler 自己判：47 个写端点，漏一处就是越权；
+/// 放在中间件里，新增端点只要落进映射表就自动受控。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// 只读
+    View,
+    /// 日常运维：启停 / 重启 / savepoint / 扩容 / 恢复 / 调度 / autoscaler
+    Operate,
+    /// 发布：换镜像 / 升级 / 回滚
+    Release,
+    /// 破坏性：删除作业、删快照
+    Destroy,
+    /// 平台级：配额下发、集群接入、用户、Token、设置
+    Admin,
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::View => "查看",
+            Action::Operate => "运维操作",
+            Action::Release => "发布变更",
+            Action::Destroy => "删除",
+            Action::Admin => "平台管理",
+        }
+    }
+}
+
 impl Principal {
     pub fn is_admin(&self) -> bool {
         self.role == "admin"
     }
     pub fn can_write(&self) -> bool {
-        matches!(self.role.as_str(), "admin" | "operator")
+        matches!(self.role.as_str(), "admin" | "operator" | "releaser")
     }
-    /// admin 忽略白名单；operator/viewer 只允许白名单里的 namespace（支持 `*`）。
+    /// 角色是否覆盖该动作。
+    pub fn allows(&self, action: Action) -> bool {
+        match action {
+            Action::View => true,
+            Action::Operate => matches!(self.role.as_str(), "admin" | "operator" | "releaser"),
+            Action::Release => matches!(self.role.as_str(), "admin" | "releaser"),
+            Action::Destroy | Action::Admin => self.is_admin(),
+        }
+    }
+    /// admin 忽略白名单；其余角色只允许白名单里的 namespace（支持 `*`）。
     pub fn ns_ok(&self, ns: &str) -> bool {
         self.is_admin() || self.allow_ns.iter().any(|p| p == "*" || p == ns)
     }
@@ -81,6 +121,9 @@ pub struct AppState {
     pub throughput_cache: RwLock<HashMap<String, (f64, f64, Instant)>>,
     /// MCP token 的令牌桶：token_id → (剩余令牌, 上次补充时刻)
     pub mcp_rate: RwLock<HashMap<String, (f64, Instant)>>,
+    /// SSO（OIDC）的一次性登录事务：state → (code_verifier, nonce, 创建时刻)。
+    /// 放内存、带 TTL：state 只活几分钟，重启丢失也只是"重新点一次登录"。
+    pub sso_states: RwLock<HashMap<String, (String, String, Instant)>>,
     /// 审批事件广播：MCP 落了新审批 / 有人批了，都往这里推，前端用 SSE 收
     pub approvals_tx: tokio::sync::broadcast::Sender<String>,
     /// 索引同步单飞：后台周期同步与手动刷新不能同时跑（两次全量覆盖会互相删行）
@@ -102,6 +145,12 @@ pub struct AppState {
     /// 双击/连点/脚本重试都会命中同一个 key，第二个请求直接 409，
     /// 而不是把同一动作对集群执行两次（重启连点 3 次曾把作业打成 FAILED）。
     pub inflight: std::sync::Mutex<HashMap<String, Instant>>,
+    /// 每个集群的 watch 任务句柄：动态接入 / 重连 / 移除时必须能停掉旧任务，
+    /// 否则重连后旧 client 上的 watcher 会继续往索引里写（两个 watcher 抢同一份行）。
+    pub watchers: std::sync::Mutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
+    /// 重采样（背压/健康/DAG）的单飞锁：多人同时点同一作业的采样按钮时，
+    /// 只让第一个真的去打 JobManager，其余等它的结果（避免把 JM 打满）。
+    pub heavy_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// 写操作期间的占位守卫：drop 时自动释放，异常返回也不会卡住后续请求。
@@ -195,6 +244,60 @@ impl AppState {
             .and_then(|g| *g)
             .map(|at| at.elapsed().as_secs())
     }
+
+    // ---------------------------------------------------------------- watchers
+
+    /// 给一个集群挂 watcher，并**替换**掉它之前的任务。
+    ///
+    /// 动态接入/重连都会换一份 client：旧 watcher 不停掉的话，两套 watch 会同时
+    /// 往同一份索引里 upsert（旧 client 还可能指向已经失效的 apiserver）。
+    pub fn replace_watchers(self: &Arc<Self>, id: &str, handles: Vec<tokio::task::JoinHandle<()>>) {
+        let mut g = self
+            .watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(old) = g.insert(id.to_string(), handles) {
+            for h in old {
+                h.abort();
+            }
+        }
+    }
+
+    /// 停掉某集群的 watcher（移除集群时调用）。
+    pub fn abort_watchers(&self, id: &str) {
+        let mut g = self
+            .watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(old) = g.remove(id) {
+            for h in old {
+                h.abort();
+            }
+        }
+    }
+
+    /// 当前有 watcher 的集群数（`/readyz` 与诊断用）。
+    pub fn watcher_count(&self) -> usize {
+        self.watchers
+            .lock()
+            .map(|g| g.values().filter(|v| !v.is_empty()).count())
+            .unwrap_or(0)
+    }
+
+    /// 取某个 key 的单飞锁（同 key 的并发采样串行化）。
+    pub fn heavy_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut g = self
+            .heavy_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 顺手做体积保护：key 是 cluster/ns/name 维度，量大时要能回收
+        if g.len() > 1024 {
+            g.clear();
+        }
+        g.entry(key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
     /// 占用一个写操作槽位。同一个 key 在 `ttl` 内只允许一个请求在跑。
     pub fn begin_action(self: &Arc<Self>, key: &str, ttl: Duration) -> Result<ActionGuard> {
         let mut g = self
@@ -270,9 +373,11 @@ impl AppState {
 
     pub async fn heavy_put(&self, key: &str, value: serde_json::Value) {
         let mut map = self.heavy_cache.write().await;
-        // 顺手做体积保护：缓存表不该无限增长
+        // 顺手做体积保护：缓存表不该无限增长。
+        // 保留窗口取 600s 而不是 120s——CRD 列表缓存（`crds/{id}`）的 TTL 就是 10 分钟，
+        // 用 120s 清理会让它在大集群里被提前清掉，变成每次详情页都去 list CRD。
         if map.len() > 512 {
-            map.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(120));
+            map.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(600));
         }
         map.insert(key.to_string(), (value, Instant::now()));
     }
@@ -281,12 +386,38 @@ impl AppState {
         !self.clusters.read().await.is_empty()
     }
 
+    /// 集群里实际存在哪些 Flink CRD（复数资源名），缓存 10 分钟。
+    ///
+    /// 兼容矩阵靠它判断"快照 CR / 蓝绿 / 会话作业"是否可用——
+    /// 用**观测到的 CRD** 比猜 operator 版本号可靠（各版本引入时间对不上）。
+    /// 读不到就返回空：宁可让入口置灰，也不要让用户点了按钮拿 404。
+    pub async fn cluster_kinds(&self, id: &str) -> Vec<String> {
+        let key = format!("crds/{id}");
+        if let Some(v) = self.heavy_get(&key, Duration::from_secs(600)).await {
+            if let Some(arr) = v.as_array() {
+                return arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect();
+            }
+        }
+        let Ok(c) = self.cluster(id).await else {
+            return Vec::new();
+        };
+        let kinds = c.supported_kinds().await.unwrap_or_default();
+        self.heavy_put(&key, serde_json::json!(kinds)).await;
+        kinds
+    }
+
     /// Flink JobManager REST 客户端。
     ///
     /// 地址解析交给 `Cluster::rest_endpoint`：平台在集群内走 DNS，
     /// 在集群外走 Service 的 nodePort（这是踩过的坑，见 docs/data-sources.md）。
     pub async fn rest_for(&self, cluster: &str, ns: &str, name: &str) -> Result<FlinkRest> {
-        let key = format!("{cluster}/{ns}/{name}");
+        // 键必须无歧义：用 `/` 拼接时，`ns="a" name="b/c"` 与 `ns="a/b" name="c"`
+        // 会撞成同一个 key，于是 60s 内可能把一个作业的请求打到另一个作业的 base 上。
+        // 用不可打印分隔符（\u{1f}）而不是 `/`。
+        let key = format!("{cluster}\u{1f}{ns}\u{1f}{name}");
         if let Some((base, at)) = self.rest_cache.read().await.get(&key) {
             if at.elapsed() < Duration::from_secs(60) {
                 // 复用全局 reqwest::Client（连接池是 Client 级的，
@@ -337,6 +468,25 @@ impl AppState {
     /// 库里没有该账号时回落到内置管理员（env 的 admin，角色 admin）：
     /// 这样老部署升级后不需要先建表数据就能进来建第一个账号。
     pub async fn principal(&self, headers: &HeaderMap) -> Option<Principal> {
+        // ---- 机器身份（MCP Bearer）
+        //
+        // 旧实现：rbac/csrf 看到 `Authorization: Bearer …` 的**形状**就整层跳过，
+        // 而真正的身份仍是会话 Cookie → 一个 viewer 只要塞一个语法正确的假 Bearer，
+        // 就能跳过全部角色/动作/命名空间/CSRF 检查。
+        //
+        // 现在：Token 必须真的有效才被当作身份；无效/过期/撤销 → **当作没带 Bearer**，
+        // 落回 Cookie 身份（于是 RBAC 照常按角色判、CSRF 照常要求），而不是变成 401
+        // ——否则一个畸形头就能把正常用户的会话打断。
+        if crate::mcp_guard::is_mcp(headers) {
+            if let Some(token) = crate::mcp_guard::peek_valid(self, headers).await {
+                return Some(Principal {
+                    user: format!("token:{}", token.name),
+                    role: mcp_role(&token),
+                    allow_ns: token.allow_ns.clone(),
+                });
+            }
+            tracing::warn!("ignoring invalid mcp bearer; falling back to session identity");
+        }
         let user = self.session_user(headers).await?;
         match self.store.get_user(&user).await {
             Ok(Some(u)) => {
@@ -349,11 +499,22 @@ impl AppState {
                     allow_ns: u.allow_ns,
                 })
             }
-            Ok(None) => Some(Principal {
-                user,
-                role: "admin".into(),
-                allow_ns: Vec::new(),
-            }),
+            // **账号不存在 = 没有身份**（fail closed）。
+            //
+            // 旧实现在这里回退成 `role: "admin"`——本意是给"环境变量写死的内置
+            // admin（不在 users 表里）"用，结果删掉一个账号后，对方手里的会话
+            // 立刻变成平台管理员。现在只认配置里的那个用户名。
+            Ok(None) => {
+                if user == self.cfg.admin_user {
+                    Some(Principal {
+                        user,
+                        role: "admin".into(),
+                        allow_ns: Vec::new(),
+                    })
+                } else {
+                    None
+                }
+            }
             Err(e) => {
                 warn!(error = %e, "principal lookup failed");
                 None
@@ -486,4 +647,19 @@ pub fn cookie(headers: &HeaderMap, key: &str) -> Option<String> {
         .filter_map(|kv| kv.trim().split_once('='))
         .find(|(k, _)| *k == key)
         .map(|(_, v)| v.to_string())
+}
+
+/// 把 MCP Token 的 scope 映射成平台角色（用于 `principal()`）。
+///
+/// 为什么需要映射：Token 只有三个 scope（read / operate / admin），而平台有四个角色。
+/// 这里刻意**收敛**：Token 永远拿不到 `releaser` 的"换镜像"能力之外的额外权限，
+/// 因为 `admin` scope 已经是最高，`operate` 相当于 operator，`read` 相当于 viewer。
+fn mcp_role(token: &flinkops_store::McpToken) -> String {
+    if token.scopes.iter().any(|s| s == "admin" || s == "*") {
+        "admin".into()
+    } else if token.scopes.iter().any(|s| s == "operate") {
+        "operator".into()
+    } else {
+        "viewer".into()
+    }
 }

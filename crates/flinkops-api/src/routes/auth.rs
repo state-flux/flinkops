@@ -49,6 +49,10 @@ fn client_ip(headers: &HeaderMap) -> String {
 }
 
 /// 是否给 Cookie 加 `Secure`：显式配置优先，否则看反代是否终止了 TLS。
+pub(crate) fn use_secure_public(st: &AppState, headers: &HeaderMap) -> bool {
+    use_secure(st, headers)
+}
+
 fn use_secure(st: &AppState, headers: &HeaderMap) -> bool {
     if let Some(v) = st.cfg.cookie_secure {
         return v;
@@ -73,8 +77,14 @@ pub async fn login(
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Response {
+    // 限流键：**按账号**，不按客户端可伪造的 X-Forwarded-For。
+    //
+    // 旧实现是 `{ip}|{username}`，而 ip 取的是 XFF 的第一跳——攻击者每次换一个
+    // 假 IP 就得到一个新的计数桶，5 次锁定形同虚设（密码和 TOTP 都靠这个计数）。
+    // 现在：账号维度必锁；IP 只是附加维度（换 IP 也绕不过账号锁定）。
     let ip = client_ip(&headers);
-    let throttle_key = format!("{ip}|{}", req.username);
+    let throttle_key = format!("user:{}", req.username);
+    let ip_key = format!("ip:{ip}");
     if let Some(secs) = st.login_locked_secs(&throttle_key) {
         st.audit(
             &req.username,
@@ -136,7 +146,9 @@ pub async fn login(
     }
 
     if !authed || !totp_ok {
+        // 账号维度与 IP 维度各记一次：换 IP 绕不过账号锁，换账号绕不过 IP 锁
         let locked = st.record_login_failure(&throttle_key);
+        let _ = st.record_login_failure(&ip_key);
         st.audit(
             &req.username,
             "auth.login",

@@ -27,8 +27,11 @@ pub async fn apply_podmonitor(
     w: RequireWrite,
     Json(body): Json<PodMonitorBody>,
 ) -> ApiResult<Json<Value>> {
-    let AuthUser { user, .. } = u;
+    let AuthUser { user, headers, .. } = u;
     let _w = w;
+
+    // 会 apply 集群对象：admin + MCP gate + 审批（security-audit：之前只有 RequireWrite）
+    st.require_admin(&headers).await.map_err(ApiError)?;
 
     let obj: Value = serde_yaml::from_str(&body.yaml)
         .map_err(|e| ApiError(Error::BadRequest(format!("YAML 解析失败: {e}"))))?;
@@ -65,6 +68,29 @@ pub async fn apply_podmonitor(
     if !c.namespace_exists(&ns).await? {
         return Err(ApiError(Error::BadRequest(format!("命名空间 {ns} 不存在"))));
     }
+    // 会改集群对象：MCP gate + 审批（拿到 ns 之后才能判范围）
+    crate::mcp_guard::gate(
+        &st,
+        &headers,
+        "flinkops_apply_podmonitor",
+        &ns,
+        "",
+        serde_json::json!({ "cluster": cluster_id, "ns": ns }),
+        true,
+    )
+    .await
+    .map_err(ApiError)?;
+    crate::approval::require(
+        &st,
+        &headers,
+        &user,
+        "observability.podmonitor",
+        &ns,
+        &serde_json::json!({ "cluster": cluster_id, "ns": ns }),
+        true,
+    )
+    .await
+    .map_err(ApiError)?;
     let name = c
         .apply_custom("monitoring.coreos.com", "v1", "PodMonitor", &ns, obj)
         .await?;

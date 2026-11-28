@@ -27,6 +27,9 @@ use serde_json::{json, Value};
 use client::Platform;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
+/// 平台 MCP 契约版本（`docs/mcp-spec.md`）。工具面变动时必须递增，
+/// 客户端与平台不一致时 `flinkops_version` 能直接指出来。
+pub const CONTRACT_VERSION: &str = "1";
 
 #[tokio::main]
 async fn main() {
@@ -51,11 +54,31 @@ async fn main() {
 
     if args.iter().any(|a| a == "--check") {
         match platform.get("/api/me").await {
-            Ok(v) => println!(
-                "ok: {} @ {}",
-                v.get("user").and_then(|u| u.as_str()).unwrap_or("?"),
-                base
-            ),
+            Ok(v) => {
+                println!(
+                    "ok: {} @ {}",
+                    v.get("user").and_then(|u| u.as_str()).unwrap_or("?"),
+                    base
+                );
+                // 顺带做一次版本协商：契约版本对不上时只说清楚，不阻断使用
+                match platform.get("/api/version").await {
+                    Ok(ver) => {
+                        let server = ver
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?")
+                            .to_string();
+                        if server != env!("CARGO_PKG_VERSION") {
+                            eprintln!(
+                                "warn: 客户端 {} 与平台 {server} 版本不一致（契约 {}）",
+                                env!("CARGO_PKG_VERSION"),
+                                CONTRACT_VERSION
+                            );
+                        }
+                    }
+                    Err(e) => eprintln!("warn: 读不到平台版本（{e}）"),
+                }
+            }
             Err(e) => {
                 eprintln!("token 不可用：{e}");
                 std::process::exit(1);

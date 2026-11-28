@@ -6,9 +6,13 @@
 mod apply;
 mod connect;
 mod discovery;
+mod infra;
 mod jobs;
 mod objects;
 mod runtime;
+pub mod throttle;
+
+use std::sync::Arc;
 
 use flinkops_types::{crd, Error, EventView, JobSummary, Result};
 use futures::StreamExt;
@@ -95,6 +99,8 @@ pub struct Cluster {
     pub in_cluster: bool,
     /// kubeconfig 里 api-server 的 host（用于推算 NodePort 可达地址）
     pub api_host: Option<String>,
+    /// 本集群的 apiserver 限流器（并发 + QPS）：所有 CRD 读写都要先过它
+    pub throttle: Arc<throttle::Throttle>,
 }
 
 impl Cluster {}

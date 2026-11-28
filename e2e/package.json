@@ -1,0 +1,15 @@
+{
+  "name": "flinkops-e2e",
+  "private": true,
+  "version": "0.0.0",
+  "description": "FlinkOps UI 端到端测试（Playwright）",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "report": "playwright show-report",
+    "install:browsers": "playwright install --with-deps chromium"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0"
+  }
+}

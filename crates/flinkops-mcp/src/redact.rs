@@ -35,6 +35,31 @@ pub fn redact_yaml_text(text: &str) -> (String, Vec<String>) {
             skip_indent = Some(indent);
             continue;
         }
+        // flinkConfiguration 里的凭据（s3.secret.key / password / token …）：
+        // 平台 REST 侧用 `crd::redact_sensitive` 按**键名**打码，这里行级也要跟上，
+        // 否则 MCP 工具会把凭据带进模型上下文（security-audit 项）。
+        if let Some((key, _)) = line.split_once(':') {
+            let k = key.trim().to_ascii_lowercase();
+            const NEEDLES: [&str; 6] = [
+                "secret",
+                "password",
+                "passwd",
+                "token",
+                "access_key",
+                "private_key",
+            ];
+            if NEEDLES.iter().any(|n| k.contains(n)) && !trimmed.starts_with("value:") {
+                out.push_str(&format!(
+                    "{}{}: \"***\"\n",
+                    " ".repeat(indent),
+                    key.trim_end()
+                ));
+                if !dropped.iter().any(|d| d == "flinkConfiguration.secret") {
+                    dropped.push("flinkConfiguration.secret".into());
+                }
+                continue;
+            }
+        }
         if trimmed.starts_with("value:") {
             out.push_str(&format!("{}value: \"***\"\n", " ".repeat(indent)));
             if !dropped.iter().any(|d| d == "env.value") {
@@ -67,6 +92,20 @@ mod tests {
         assert!(!out.contains("value: real"));
         assert!(dropped.iter().any(|d| d == "podTemplate"));
         assert!(out.contains("parallelism: 2"));
+    }
+
+    /// flinkConfiguration 里的凭据必须打码（REST 侧按 key 名打码，MCP 侧曾漏掉这一半）。
+    #[test]
+    fn flink_configuration_secrets_are_masked() {
+        let yaml = "spec:\n  flinkConfiguration:\n    s3.secret.key: abcdef\n    security.ssl.keystore-password: pw\n    taskmanager.numberOfTaskSlots: \"2\"\n";
+        let (out, dropped) = redact_yaml_text(yaml);
+        assert!(!out.contains("abcdef"), "S3 secret 不能出现：{out}");
+        assert!(
+            !out.contains("keystore-password: pw"),
+            "keystore 密码不能出现：{out}"
+        );
+        assert!(out.contains("numberOfTaskSlots"), "非敏感键要保留：{out}");
+        assert!(dropped.iter().any(|d| d == "flinkConfiguration.secret"));
     }
 
     #[test]

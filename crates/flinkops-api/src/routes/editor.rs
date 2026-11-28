@@ -242,9 +242,13 @@ pub async fn job_yaml(
 ) -> ApiResult<Response> {
     let AuthUser { .. } = u;
     // 默认打码：CR 里常有 initContainer 的 AK/SK，避免截图/分享泄露
-    let do_redact = q.get("redact").map(|v| v != "false").unwrap_or(true);
-    // 默认剥掉服务端字段：managedFields 动辄上百行，把 spec 顶到屏幕外，
-    // 而且复制出去 apply 会报错。`?raw=true` 保留原始形态。
+    // **永远打码**：CR 里常有 initContainer 的 AK/SK。
+    // 旧实现允许 `?redact=false` 拿明文，而这是一个普通 GET（viewer 就能调），
+    // 等于"打码"只是界面装饰。要看明文必须走 admin + 审计的独立入口。
+    let do_redact = true;
+    let _ = q.get("redact"); // 参数保留但不影响行为，避免老前端报错
+                             // 默认剥掉服务端字段：managedFields 动辄上百行，把 spec 顶到屏幕外，
+                             // 而且复制出去 apply 会报错。`?raw=true` 保留原始形态。
     let keep_raw = q.get("raw").map(|v| v == "true").unwrap_or(false);
     // SessionJob 也要能看 YAML（原来硬编码 FlinkDeployment → 404）
     let (_kind, mut obj) = st.cluster(&cluster).await?.get_any(&ns, &name).await?;

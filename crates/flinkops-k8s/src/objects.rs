@@ -9,6 +9,8 @@ impl Cluster {
     /// 单次 list 不带 limit 会把整类对象一次拉回来：51 个作业没事，
     /// 1000+ 作业时 apiserver/etcd 与平台内存都会吃紧。这里按 500 一页取完。
     pub async fn list_raw(&self, kind: &str, ns: Option<&str>) -> Result<Vec<Value>> {
+        // 限流：所有 CRD 读都过闸（并发 8 + 40qps），避免批量扫描把 apiserver 打满
+        let _t = self.throttle.acquire().await;
         let api = self.api(kind, ns);
         let mut out: Vec<Value> = Vec::new();
         let mut token: Option<String> = None;
@@ -33,6 +35,7 @@ impl Cluster {
     }
 
     pub async fn get_raw(&self, kind: &str, ns: &str, name: &str) -> Result<Value> {
+        let _t = self.throttle.acquire().await;
         let obj = kube_io(kind, self.api(kind, Some(ns)).get(name)).await?;
         serde_json::to_value(&obj).map_err(|e| Error::Internal(format!("serialize {kind}: {e}")))
     }
@@ -60,6 +63,7 @@ impl Cluster {
         patch: Value,
     ) -> Result<Value> {
         self.ensure_writable()?;
+        let _t = self.throttle.acquire().await;
         let obj = kube_io(
             kind,
             self.api(kind, Some(ns))
@@ -98,6 +102,7 @@ impl Cluster {
     /// 创建对象（**不是** server-side apply）：重名由 apiserver 返回 409。
     pub async fn create_object(&self, kind: &str, ns: &str, obj: Value) -> Result<Value> {
         self.ensure_writable()?;
+        let _t = self.throttle.acquire().await;
         let dyn_obj: DynamicObject = serde_json::from_value(obj)
             .map_err(|e| Error::BadRequest(format!("invalid {kind} object: {e}")))?;
         let out = kube_io(
@@ -113,6 +118,7 @@ impl Cluster {
     /// 平台的"预检"用它，才能拿到和真实提交一致的裁决。
     pub async fn create_object_dryrun(&self, kind: &str, ns: &str, obj: Value) -> Result<Value> {
         self.ensure_writable()?;
+        let _t = self.throttle.acquire().await;
         let dyn_obj: DynamicObject = serde_json::from_value(obj)
             .map_err(|e| Error::BadRequest(format!("invalid {kind} object: {e}")))?;
         let pp = PostParams {
@@ -132,6 +138,7 @@ impl Cluster {
         obj: Value,
     ) -> Result<Value> {
         self.ensure_writable()?;
+        let _t = self.throttle.acquire().await;
         let dyn_obj: DynamicObject = serde_json::from_value(obj)
             .map_err(|e| Error::BadRequest(format!("invalid {kind} object: {e}")))?;
         let out = self
@@ -145,6 +152,7 @@ impl Cluster {
     /// 删除资源（作业 / 快照）。
     pub async fn delete_object(&self, kind: &str, ns: &str, name: &str) -> Result<()> {
         self.ensure_writable()?;
+        let _t = self.throttle.acquire().await;
         self.api(kind, Some(ns))
             .delete(name, &kube::api::DeleteParams::default())
             .await
@@ -153,6 +161,33 @@ impl Cluster {
     }
 
     /// 任意 CRD 的 server-side apply（PodMonitor 等第三方 CR 用）。
+    /// Patch **status** 子资源（merge）。
+    ///
+    /// BlueGreen 的 abort 就是"写 status.deploymentStatus.abortTimestamp"——
+    /// operator 自己就是这么触发的，我们照做，而不是删 CR（删了会连带清掉蓝环境）。
+    pub async fn patch_status_merge(
+        &self,
+        kind: &str,
+        ns: &str,
+        name: &str,
+        patch: Value,
+    ) -> Result<Value> {
+        self.ensure_writable()?;
+        let _t = self.throttle.acquire().await;
+        use kube::api::Patch;
+        let obj = self
+            .api(kind, Some(ns))
+            .patch_status(
+                name,
+                &kube::api::PatchParams::default(),
+                &Patch::Merge(&patch),
+            )
+            .await
+            .map_err(|e| map_err(kind, e))?;
+        serde_json::to_value(&obj)
+            .map_err(|e| Error::Internal(format!("decode {kind} {ns}/{name} status: {e}")))
+    }
+
     pub async fn apply_custom(
         &self,
         group: &str,
@@ -162,6 +197,7 @@ impl Cluster {
         obj: Value,
     ) -> Result<String> {
         self.ensure_writable()?;
+        let _t = self.throttle.acquire().await;
         let name = obj
             .get("metadata")
             .and_then(|m| m.get("name"))

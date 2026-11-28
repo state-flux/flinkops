@@ -237,13 +237,25 @@ async function runSql() {
 
 function explainExecution() {
   // SQL Gateway 是 Flink 1.16（FLIP-163）才引入的独立进程；session cluster（JM+TM）不自带。
-  const verRaw = String(cur.value?.flinkVersion ?? "").replace(/[^\d.]/g, "");
-  const ver = Number(verRaw) || 0;
+  //
+  // 版本判断优先用后端下发的兼容矩阵（`features`，单一事实源）：它同时考虑了
+  // Flink 版本与集群里实际的 CRD，前端不再自己数小数点。
   if (!picked.value) {
     notify(t("sql.gatewayNeeds16"), "warn", 8000);
     return;
   }
-  if (ver && ver < GATEWAY_MIN_VERSION) {
+  const gw = (cur.value?.features ?? []).find((f) => f.id === "sql_gateway");
+  if (gw && !gw.available) {
+    notify(gw.reason ?? t("sql.versionTooOld", {
+      cluster: picked.value,
+      version: cur.value?.flinkVersion ?? "1.15",
+    }), "warn", 11000);
+    return;
+  }
+  // 老后端（没有 features 字段）时退回本地版本比较
+  const verRaw = String(cur.value?.flinkVersion ?? "").replace(/[^\d.]/g, "");
+  const ver = Number(verRaw) || 0;
+  if (!gw && ver && ver < GATEWAY_MIN_VERSION) {
     notify(
       t("sql.versionTooOld", { cluster: picked.value, version: cur.value?.flinkVersion ?? "1.15" }),
       "warn",

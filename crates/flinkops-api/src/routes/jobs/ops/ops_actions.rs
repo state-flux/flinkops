@@ -73,13 +73,39 @@ pub async fn set_image(
             "upgradeMode={mode} 需要先配置 state.savepoints.dir（作业 flinkConfiguration 或环境基线），否则升级会卡在 savepoint 失败；确认不需要保状态请改用 upgradeMode=stateless"
         ))));
     }
+    // 审批放在校验之后：参数都不合法时不必打扰审批人
+    crate::approval::require(
+        &st,
+        &headers,
+        &user,
+        "job.upgrade",
+        &format!("{ns}/{name}"),
+        &json!({ "image": body.image.trim(), "upgradeMode": mode }),
+        true,
+    )
+    .await
+    .map_err(ApiError)?;
+
+    let spec_before = obj.get("spec").cloned().unwrap_or(Value::Null);
     let patch = json!({
         "spec": {
             "image": body.image.trim(),
             "job": { "upgradeMode": mode }
         }
     });
-    c.patch_merge(&kind, &ns, &name, patch).await?;
+    c.patch_merge(&kind, &ns, &name, patch.clone()).await?;
+    let rev = record_revision(
+        &st,
+        &cluster,
+        &ns,
+        &name,
+        "upgrade",
+        &user,
+        "ok",
+        &spec_before,
+        Some(&spec_after(&spec_before, &patch)),
+    )
+    .await;
     st.audit(
         &user,
         "job.upgrade",
@@ -91,7 +117,7 @@ pub async fn set_image(
         None,
     );
     Ok(Json(
-        json!({ "ok": true, "image": body.image.trim(), "upgradeMode": mode }),
+        json!({ "ok": true, "image": body.image.trim(), "upgradeMode": mode, "revision": rev }),
     ))
 }
 
@@ -156,6 +182,13 @@ pub async fn set_autoscaler(
 pub struct ScaleBody {
     pub parallelism: Option<i64>,
     pub task_manager_replicas: Option<i64>,
+    /// auto（默认）| in-place | restart
+    ///
+    /// auto：能原地就原地（不重启），否则重新部署。
+    /// in-place：要求必须原地，条件不满足直接 409 并说明原因（避免"以为没重启其实重启了"）。
+    /// restart：强制走重新部署。
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 pub async fn scale(
@@ -236,8 +269,88 @@ pub async fn scale(
         }
     }
 
-    c.patch_merge(&kind, &ns, &name, json!({ "spec": spec }))
-        .await?;
+    // 扩缩容的审批门槛：翻倍或腰斩才算高危（±10% 也要批就没人用了）。
+    // 阈值判断用"当前并行度"做基准，当前值读不到时按高危处理。
+    let cur_parallelism = flinkops_types::crd::i(&obj, &["spec", "job", "parallelism"])
+        .or_else(|| flinkops_types::crd::i(&obj, &["spec", "taskManager", "replicas"]))
+        .unwrap_or(0);
+    let next_parallelism = body.parallelism.unwrap_or(cur_parallelism);
+    let needed = crate::approval::scale_is_high_risk(cur_parallelism, next_parallelism);
+    crate::approval::require(
+        &st,
+        &headers,
+        &user,
+        "job.scale",
+        &format!("{ns}/{name}"),
+        &json!({ "parallelism": body.parallelism, "taskManagerReplicas": body.task_manager_replicas }),
+        needed,
+    )
+    .await
+    .map_err(ApiError)?;
+
+    let spec_before = obj.get("spec").cloned().unwrap_or(Value::Null);
+    let patch = json!({ "spec": spec });
+
+    // ---- 原地扩缩判定（不重启作业）
+    //
+    // operator 在 Flink ≥1.18 + adaptive 调度器下走 Rescale API 原地改并行度；
+    // 条件不满足会退化成"重新部署"（作业重启、可能掉一次 checkpoint）。
+    // 用户必须知道这一次到底是哪种，所以把判定结果原样返回。
+    let mode_req = body.mode.as_deref().unwrap_or("auto").to_ascii_lowercase();
+    if !["auto", "in-place", "restart"].contains(&mode_req.as_str()) {
+        return Err(ApiError(Error::BadRequest(
+            "mode 只能是 auto / in-place / restart".into(),
+        )));
+    }
+    let job_state =
+        flinkops_types::crd::s(&obj, &["status", "jobStatus", "state"]).unwrap_or_default();
+    let flink_version = flinkops_types::crd::s(&obj, &["spec", "flinkVersion"]);
+    let scheduler = flinkops_types::crd::s(
+        &obj,
+        &["spec", "flinkConfiguration", "jobmanager.scheduler"],
+    );
+    let inplace_flag = flinkops_types::crd::s(
+        &obj,
+        &[
+            "spec",
+            "flinkConfiguration",
+            "kubernetes.operator.job.upgrade.inplace-scaling.enabled",
+        ],
+    );
+    let decision = flinkops_core::scaling::can_scale_in_place(
+        flink_version.as_deref(),
+        scheduler.as_deref(),
+        inplace_flag.as_deref(),
+        &job_state,
+        body.task_manager_replicas.is_some(),
+    );
+    let use_in_place = match mode_req.as_str() {
+        "in-place" => {
+            if !decision.in_place {
+                return Err(ApiError(Error::Conflict(format!(
+                    "要求原地扩缩，但条件不满足：{}",
+                    decision.reasons.join("；")
+                ))));
+            }
+            true
+        }
+        "restart" => false,
+        _ => decision.in_place,
+    };
+    let scale_mode = if use_in_place { "in-place" } else { "restart" };
+    c.patch_merge(&kind, &ns, &name, patch.clone()).await?;
+    let rev = record_revision(
+        &st,
+        &cluster,
+        &ns,
+        &name,
+        "scale",
+        &user,
+        "ok",
+        &spec_before,
+        Some(&spec_after(&spec_before, &patch)),
+    )
+    .await;
     st.audit(
         &user,
         "job.scale",
@@ -246,12 +359,22 @@ pub async fn scale(
         &ns,
         "ok",
         Some(format!(
-            "parallelism={:?} tm={:?}",
+            "parallelism={:?} tm={:?} mode={scale_mode}",
             body.parallelism, body.task_manager_replicas
         )),
         None,
     );
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({
+        "ok": true,
+        "revision": rev,
+        "mode": scale_mode,
+        "reasons": decision.reasons,
+        "note": if scale_mode == "in-place" {
+            "原地扩缩：作业不重启、不触发 savepoint；作业图并行度会由 adaptive 调度器直接调整"
+        } else {
+            "重新部署：作业会重启（可能掉一次 checkpoint）；想要不重启请把 jobmanager.scheduler 设为 adaptive 且 Flink ≥1.18"
+        },
+    })))
 }
 
 #[derive(serde::Deserialize)]
@@ -302,6 +425,53 @@ pub async fn set_rest_exposed(
         "ok": true,
         "type": kind,
         "note": "已写入 flinkConfiguration；operator 重建 Service 后生效（约 30-60s）",
+    })))
+}
+
+/// GET /api/jobs/{c}/{ns}/{n}/autoscaler —— 读当前生效的 autoscaler 配置并体检
+///
+/// "开了 autoscaler 却没生效"最常见的两个原因：键名拼错（operator 静默忽略）、
+/// 没设配额（扩容没天花板）。这里把两者都指出来，而不是让人去翻 operator 日志。
+pub async fn get_autoscaler(
+    State(st): State<Arc<AppState>>,
+    u: AuthUser,
+    j: JobTarget,
+) -> ApiResult<Json<Value>> {
+    let AuthUser { headers, .. } = u;
+    let JobTarget { cluster, ns, name } = j;
+    crate::mcp_guard::check_job_scope(&st, &headers, &ns, &name)
+        .await
+        .map_err(ApiError)?;
+    let obj = st
+        .cluster(&cluster)
+        .await?
+        .get_raw(crd::KIND_DEPLOYMENT, &ns, &name)
+        .await?;
+    let mut cfg = std::collections::BTreeMap::new();
+    if let Some(map) = obj
+        .pointer("/spec/flinkConfiguration")
+        .and_then(|v| v.as_object())
+    {
+        for (k, v) in map {
+            if k.starts_with("job.autoscaler") {
+                let text = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                cfg.insert(k.clone(), text);
+            }
+        }
+    }
+    let warnings = autoscaler::audit_config(&cfg);
+    let enabled = cfg
+        .get(autoscaler::K_ENABLED)
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    Ok(Json(json!({
+        "enabled": enabled,
+        "config": cfg,
+        "warnings": warnings,
+        "knownKeys": autoscaler::KNOWN_KEYS,
     })))
 }
 

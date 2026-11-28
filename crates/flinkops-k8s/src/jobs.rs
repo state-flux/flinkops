@@ -128,6 +128,7 @@ impl Cluster {
     /// 现在冲突即返回 409，由调用方决定要不要重试。
     pub async fn bump_restart_nonce_kind(&self, kind: &str, ns: &str, name: &str) -> Result<i64> {
         self.ensure_writable()?;
+        let _t = self.throttle.acquire().await;
         let mut obj = self.get_raw(kind, ns, name).await?;
         let current = crd::i(&obj, &["spec", "restartNonce"]).unwrap_or(0);
         let next = current + 1;

@@ -33,6 +33,8 @@ pub async fn list(
                 continue;
             }
         }
+        // 兼容矩阵按集群算一次：同一集群里的会话集群共享 CRD 列表
+        let kinds = st.cluster_kinds(id).await;
         for obj in c.list_sessions(None).await? {
             let s = crd::summary(id, crd::KIND_DEPLOYMENT, &obj);
             if let Some(t) = &tok {
@@ -54,6 +56,8 @@ pub async fn list(
                 "usedSlots": Value::Null,
                 "idleTtl": crd::s(&obj, &["spec", "flinkConfiguration", "kubernetes.operator.session.idle.ttl"]),
                 "sqlGateway": Value::Null,
+                // SQL 工作台等入口按它灰化（Flink <1.16 没有 SQL Gateway）
+                "features": flinkops_core::compat::evaluate(s.flink_version.as_deref(), &kinds),
             }));
         }
     }

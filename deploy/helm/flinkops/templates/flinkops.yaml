@@ -1,5 +1,6 @@
 {{- $fullName := include "flinkops.fullname" . -}}
 {{- $saName := default $fullName .Values.serviceAccount.name -}}
+{{- if .Values.serviceAccount.create }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -7,6 +8,7 @@ metadata:
   labels:
     app.kubernetes.io/name: flinkops
     app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
 ---
 {{- if .Values.rbac.create }}
 apiVersion: rbac.authorization.k8s.io/v1
@@ -14,7 +16,7 @@ kind: ClusterRole
 metadata:
   name: {{ $fullName }}
 rules:
-  # Flink Operator 的 4 类 CRD（读写；readonly 时下面会裁剪）
+  # Flink Operator 的 4 类 CRD（读写；readonly 时裁剪）
   - apiGroups: ["flink.apache.org"]
     resources:
       - flinkdeployments
@@ -27,21 +29,82 @@ rules:
       {{- else }}
       ["get", "list", "watch", "create", "update", "patch", "delete"]
       {{- end }}
+  # 读：Pod / Service / ConfigMap / Event / Namespace
   - apiGroups: [""]
     resources: ["pods", "services", "configmaps", "events", "namespaces"]
     verbs: ["get", "list", "watch"]
+  # 读：节点容量（/api/clusters/{id}/capacity：allocatable / 已分配 / 余量）
   - apiGroups: [""]
-    resources: ["pods/log"]
-    verbs: ["get"]
-  # 平台可以在作业上创建/删除 Ingress（"开 REST 入口"按钮）
-  - apiGroups: ["networking.k8s.io"]
-    resources: ["ingresses"]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+  # 读：存储生命周期（/api/storage：PVC 概览 + 孤儿识别）
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
     verbs:
       {{- if .Values.readonly }}
       ["get", "list", "watch"]
       {{- else }}
-      ["get", "list", "watch", "create", "update", "patch", "delete"]
+      # delete 只用于"孤儿 PVC 回收"（需审批 + admin），不放开 create
+      ["get", "list", "watch", "delete"]
       {{- end }}
+  # 读：准入配额预检（/api/namespaces/{ns}/admission 读 hard/used 与 LimitRange）
+  - apiGroups: [""]
+    resources: ["resourcequotas", "limitranges"]
+    verbs: ["get", "list", "watch"]
+  # 读：现有 NetworkPolicy（判断是否会与平台生成的策略冲突）
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch"]
+  # 读：PodMonitor（可观测页展示当前采集范围）
+  - apiGroups: ["monitoring.coreos.com"]
+    resources: ["podmonitors", "servicemonitors"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  # 读：ServiceAccount 下拉（提交向导/会话集群）、operator 与 Prometheus 自动发现
+  # （discovery 会 list apps/v1 deployments 与 core/v1 services）
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+  {{- if not .Values.readonly }}
+  # 写：SQL Gateway 由平台创建 Deployment + Service（crates/flinkops-api/src/routes/sessions.rs）
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["create", "update", "patch", "delete"]
+  # 写：SQL 作业的 flink-conf ConfigMap 走 server-side apply（sql/deploy.rs）
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "update", "patch"]
+  # 读：/api/admin/crd-schema 要读 FlinkDeployment 的 CRD schema
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list"]
+  # 写：作业上的 Ingress（"开 REST 入口"按钮）
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # 写：命名空间配额下发（/api/namespaces/{ns}/quota → ResourceQuota + LimitRange，
+  # 需 admin + 审批）。**只给 create/update/patch**：删除配额会解除所有上限，
+  # 平台不提供这个动作，就不该有这个权限。
+  - apiGroups: [""]
+    resources: ["resourcequotas", "limitranges"]
+    verbs: ["create", "update", "patch"]
+  # 写：NetworkPolicy 下发（/api/namespaces/{ns}/network-policy，需 admin + 审批）
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "update", "patch"]
+  # 写：PodMonitor 下发（/api/observability/podmonitor，需 admin + 审批）
+  - apiGroups: ["monitoring.coreos.com"]
+    resources: ["podmonitors"]
+    verbs: ["create", "update", "patch"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -81,10 +144,11 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   replicas: {{ .Values.replicas }}
-  {{- if eq .Values.store.type "sqlite" }}
+  # 恒定 Recreate：平台的 watcher / 告警求值 / 保留期清理 / MCP 令牌桶都是进程内状态，
+  # 滚动更新会出现"两个实例同时 watch 同一批作业 → 索引互相覆盖、告警重复"。
+  # 想跑多副本必须先让平台支持选主（当前没有），所以这里不给 RollingUpdate 的口子。
   strategy:
-    type: Recreate      # SQLite 单写者，禁止滚动双实例
-  {{- end }}
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: flinkops
@@ -121,6 +185,12 @@ spec:
             - { name: FLINKOPS_DB_MAX_MB, value: {{ .Values.audit.maxDbMb | quote }} }
             - { name: FLINKOPS_PROMETHEUS_URL, value: {{ .Values.metrics.prometheusUrl | quote }} }
             - { name: FLINKOPS_ADMIN_USER, value: {{ .Values.auth.adminUser | quote }} }
+            # 高危变更审批（删除/取消/回滚/恢复/换镜像/大幅扩缩容）
+            - { name: FLINKOPS_APPROVAL, value: {{ ternary "on" "off" .Values.approval.enabled | quote }} }
+            - { name: FLINKOPS_APPROVAL_SELF, value: {{ ternary "allow" "forbid" .Values.approval.allowSelf | quote }} }
+            # 单实例租约：多副本会互相覆盖索引/重复告警，默认拒绝第二实例启动
+            - { name: FLINKOPS_INSTANCE_LEASE_TTL, value: {{ .Values.lease.ttlSeconds | quote }} }
+            - { name: FLINKOPS_SAVEPOINT_FRESH_HOURS, value: {{ .Values.safety.savepointFreshHours | quote }} }
             {{- if eq .Values.store.type "sqlite" }}
             - { name: FLINKOPS_STORE, value: "sqlite:///data/flinkops.db?mode=rwc" }
             {{- else }}
@@ -134,8 +204,13 @@ spec:
             - name: FLINKOPS_ADMIN_PASSWORD
               valueFrom:
                 secretKeyRef: { name: {{ .Values.auth.existingSecret }}, key: password }
-            {{- else }}
+            {{- else if .Values.auth.adminPassword }}
             - { name: FLINKOPS_ADMIN_PASSWORD, value: {{ .Values.auth.adminPassword | quote }} }
+            {{- else if .Values.auth.allowInlinePassword }}
+            {{- /* 渲染时生成一次随机密码：不落 values，只在 NOTES 里出现 */}}
+            - { name: FLINKOPS_ADMIN_PASSWORD, value: {{ randAlphaNum 24 | quote }} }
+            {{- else }}
+            {{- fail "必须提供 auth.existingSecret（含 key password），或显式设 auth.allowInlinePassword=true 生成随机密码；不允许空密码安装" }}
             {{- end }}
           readinessProbe:
             httpGet: { path: /readyz, port: http }
@@ -214,4 +289,22 @@ spec:
     - hosts: [{{ .Values.ingress.host }}]
       secretName: {{ .Values.ingress.tlsSecret }}
   {{- end }}
+{{- end }}
+---
+{{- if .Values.pdb.enabled }}
+# 单副本 + Recreate 的组合下，节点驱逐会把平台整个拿走。
+# PDB 至少让"自愿中断"（drain/升级节点）时先等人看一眼，而不是静默消失。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullName }}
+  labels:
+    app.kubernetes.io/name: flinkops
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  maxUnavailable: {{ .Values.pdb.maxUnavailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: flinkops
+      app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}

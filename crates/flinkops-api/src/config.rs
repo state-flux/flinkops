@@ -31,6 +31,21 @@ pub struct Config {
     /// 启动后自动打开浏览器：`FLINKOPS_OPEN_BROWSER=1`。
     /// 便携包 / 安装包默认打开，双击 exe 就能直接用。
     pub open_browser: bool,
+    /// 高危动作是否需要审批：`FLINKOPS_APPROVAL=off` 关闭（默认开）。
+    /// 关闭只影响平台侧闸门，MCP 的一次性审批仍由 token scope 决定。
+    pub approval: bool,
+    /// 是否允许自己批自己的变更：`FLINKOPS_APPROVAL_SELF=forbid` 禁止。
+    /// 默认允许（单账号安装下禁止等于把高危动作彻底锁死），但审计里会标 selfApproved。
+    pub approval_self: bool,
+    /// 允许同库多实例同时运行：`FLINKOPS_ALLOW_MULTI_INSTANCE=1`。
+    /// 默认 false —— watcher/告警/清理是进程内状态，多副本会互相打架，启动即拒绝。
+    pub allow_multi_instance: bool,
+    /// 单实例租约 TTL（秒）：持有着超过它不续期就可被抢占。
+    pub lease_ttl_secs: u64,
+    /// 删除/取消前的"最近一次 savepoint 是否够新鲜"判定窗口（小时）。
+    pub savepoint_fresh_hours: i64,
+    /// 出站通知 webhook（留空 = 不推）；设置页的 `notify_webhook_url` 优先。
+    pub notify_webhook_url: Option<String>,
 }
 
 impl Config {
@@ -73,6 +88,15 @@ impl Config {
                 .ok()
                 .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")),
             open_browser: env_flag("FLINKOPS_OPEN_BROWSER"),
+            // 默认开：高危动作要么走审批，要么显式关掉并且自己知道后果
+            approval: !env_is("FLINKOPS_APPROVAL", &["off", "0", "false", "no"]),
+            approval_self: !env_is("FLINKOPS_APPROVAL_SELF", &["forbid", "off", "0", "false"]),
+            allow_multi_instance: env_flag("FLINKOPS_ALLOW_MULTI_INSTANCE"),
+            lease_ttl_secs: env_parse("FLINKOPS_INSTANCE_LEASE_TTL", 30u64).max(10),
+            savepoint_fresh_hours: env_parse("FLINKOPS_SAVEPOINT_FRESH_HOURS", 24i64).max(1),
+            notify_webhook_url: std::env::var("FLINKOPS_NOTIFY_WEBHOOK")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
         }
     }
 }
@@ -298,6 +322,19 @@ fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
 fn env_flag(key: &str) -> bool {
     std::env::var(key)
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// 环境变量是否落在给定的"关闭值"集合里（大小写不敏感）。
+///
+/// 与 `env_flag` 的分工：flag 语义是"设了才开"，这里是"设成这些值就关"，
+/// 用于默认开启的开关（审批、单实例）。
+fn env_is(key: &str, matches: &[&str]) -> bool {
+    std::env::var(key)
+        .map(|v| {
+            let t = v.trim().to_ascii_lowercase();
+            matches.iter().any(|m| *m == t)
+        })
         .unwrap_or(false)
 }
 

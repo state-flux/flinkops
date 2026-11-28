@@ -106,7 +106,9 @@ pub async fn reconnect(
     w: RequireWrite,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let AuthUser { user, .. } = u;
+    let AuthUser { user, headers, .. } = u;
+    // 集群接入/凭据属于平台级操作：handler 自己也判一次（纵深防御）
+    st.require_admin(&headers).await.map_err(ApiError)?;
     let _w = w;
 
     let _ = st.cluster(&id).await?;
@@ -126,12 +128,13 @@ pub async fn reconnect(
     })?;
     let jobs = fresh.list_jobs(None).await.map(|v| v.len()).unwrap_or(0);
 
-    st.clusters
-        .write()
-        .await
-        .insert(id.clone(), Arc::new(fresh));
+    let arc = Arc::new(fresh);
+    st.clusters.write().await.insert(id.clone(), arc.clone());
     // 端点（nodePort 等）可能变了，清掉 REST 缓存
     st.rest_cache.write().await.clear();
+    // 重连 = 换了一份 client：旧 watcher 必须停掉，否则两套 watch 抢同一份索引
+    let handles = crate::routes::jobs::spawn_cluster_watcher(st.clone(), id.clone(), arc);
+    st.replace_watchers(&id, handles);
 
     st.audit(
         &user,
@@ -164,7 +167,9 @@ pub async fn add(
     u: AuthUser,
     Json(body): Json<AddBody>,
 ) -> ApiResult<Json<Value>> {
-    let AuthUser { user, .. } = u;
+    let AuthUser { user, headers, .. } = u;
+    // 集群接入/凭据属于平台级操作：handler 自己也判一次（纵深防御）
+    st.require_admin(&headers).await.map_err(ApiError)?;
 
     let id = body.id.trim().to_string();
     if id.is_empty() || id.contains('/') {
@@ -202,15 +207,18 @@ pub async fn add(
     let kinds = fresh.supported_kinds().await.unwrap_or_default();
     let jobs = fresh.list_jobs(None).await.map(|v| v.len()).unwrap_or(0);
 
-    st.clusters
-        .write()
-        .await
-        .insert(id.clone(), Arc::new(fresh));
+    let arc = Arc::new(fresh);
+    st.clusters.write().await.insert(id.clone(), arc.clone());
     st.cluster_sources
         .write()
         .await
         .insert(id.clone(), source.clone());
     st.rest_cache.write().await.clear();
+
+    // 立刻挂 watch：否则新集群的作业要等下一次 5 分钟全量对账才出现，
+    // 用户会以为"接入失败"（实测确实如此）。
+    let handles = crate::routes::jobs::spawn_cluster_watcher(st.clone(), id.clone(), arc);
+    st.replace_watchers(&id, handles);
 
     // 持久化：重启后仍在（env 里配置的集群不会进库，避免重复）
     let (kind, path) = match &source {
@@ -252,7 +260,9 @@ pub async fn remove(
     w: RequireWrite,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let AuthUser { user, .. } = u;
+    let AuthUser { user, headers, .. } = u;
+    // 集群接入/凭据属于平台级操作：handler 自己也判一次（纵深防御）
+    st.require_admin(&headers).await.map_err(ApiError)?;
     let _w = w;
 
     if st.cfg.clusters.iter().any(|(eid, _)| eid == &id) {
@@ -270,6 +280,7 @@ pub async fn remove(
     }
     st.clusters.write().await.remove(&id);
     st.cluster_sources.write().await.remove(&id);
+    st.abort_watchers(&id);
     st.rest_cache.write().await.clear();
     st.store.delete_cluster(&id).await?;
     // 顺带清掉它的作业索引，否则列表会留下"幽灵作业"
@@ -293,7 +304,9 @@ pub async fn set_readonly(
     Path(id): Path<String>,
     Json(body): Json<ReadonlyBody>,
 ) -> ApiResult<Json<Value>> {
-    let AuthUser { user, .. } = u;
+    let AuthUser { user, headers, .. } = u;
+    // 集群接入/凭据属于平台级操作：handler 自己也判一次（纵深防御）
+    st.require_admin(&headers).await.map_err(ApiError)?;
 
     let source = st
         .cluster_sources
@@ -309,11 +322,12 @@ pub async fn set_readonly(
             message: format!("重建失败：{e}"),
         })
     })?;
-    st.clusters
-        .write()
-        .await
-        .insert(id.clone(), Arc::new(fresh));
+    let arc = Arc::new(fresh);
+    st.clusters.write().await.insert(id.clone(), arc.clone());
     st.rest_cache.write().await.clear();
+    // 只读开关也换了一份 client，watcher 跟着重建（否则它还在用旧的写权限判断）
+    let handles = crate::routes::jobs::spawn_cluster_watcher(st.clone(), id.clone(), arc);
+    st.replace_watchers(&id, handles);
 
     let (kind, path) = match &source {
         ClusterSource::InCluster => ("incluster", None),
@@ -359,7 +373,9 @@ pub async fn test(
     u: AuthUser,
     Json(body): Json<ProbeBody>,
 ) -> ApiResult<Json<Value>> {
-    let AuthUser { user, .. } = u;
+    let AuthUser { user, headers, .. } = u;
+    // 集群接入/凭据属于平台级操作：handler 自己也判一次（纵深防御）
+    st.require_admin(&headers).await.map_err(ApiError)?;
 
     let started = std::time::Instant::now();
     // 探活用的临时 client：id 固定，避免和已有集群重名

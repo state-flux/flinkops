@@ -7,6 +7,49 @@ use std::collections::BTreeMap;
 use flinkops_types::{Finding, JobSummary, Profile, Severity, SpecDiff};
 use serde_json::Value;
 
+pub mod compat;
+pub mod cost;
+pub mod drift;
+pub mod health;
+pub mod netpol;
+pub mod quota;
+pub mod reclaim;
+pub mod scaling;
+pub mod scheduling;
+pub mod semantics;
+pub mod slo;
+pub mod sso;
+pub mod tiers;
+pub mod upstream;
+pub use compat::FeatureSpec;
+pub use health::{classify_checkpoint_failure, health_report, CheckpointFailure, HealthInputs};
+pub use semantics::summarize as summarize_semantics;
+
+/// K8s quantity → 核数（`500m` → 0.5）。quota / netpol / API 层共用一套口径。
+pub fn quantity_cpu(s: &str) -> f64 {
+    let t = s.trim();
+    if let Some(m) = t.strip_suffix('m') {
+        return m.trim().parse::<f64>().unwrap_or(0.0) / 1000.0;
+    }
+    t.parse().unwrap_or(0.0)
+}
+
+/// K8s quantity → GiB（`1024Mi` → 1.0）。
+pub fn quantity_mem_gib(s: &str) -> f64 {
+    let t = s.trim();
+    let end = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(t.len());
+    let n: f64 = t[..end].parse().unwrap_or(0.0);
+    let mult = match t[end..].trim().to_ascii_lowercase().as_str() {
+        "ki" => 1.0 / 1024.0 / 1024.0,
+        "mi" => 1.0 / 1024.0,
+        "ti" | "t" => 1024.0,
+        _ => 1.0,
+    };
+    n * mult
+}
+
 // ----------------------------------------------------------- merge
 
 /// 深合并：object 递归，其它类型直接覆盖。数组整体替换。
@@ -191,7 +234,7 @@ pub fn validate_with_env(spec: &Value, env: Env) -> Vec<Finding> {
                 Some(v) if v > 0.0 => {}
                 _ => out.push(Finding::error(
                     "CPU_INVALID",
-                    &format!("{label}.cpu"),
+                    format!("{label}.cpu"),
                     "cpu 必须是 >0 的数字（如 0.5 / 1 / 2000m 不适用本字段）",
                 )),
             }
@@ -201,7 +244,7 @@ pub fn validate_with_env(spec: &Value, env: Env) -> Vec<Finding> {
             if !is_flink_memory(s) {
                 out.push(Finding::error(
                     "MEMORY_INVALID",
-                    &format!("{label}.memory"),
+                    format!("{label}.memory"),
                     format!("memory 需要「数字+单位」（如 1024m / 2g / 4GiB），当前为 {s:?}"),
                 ));
             }
@@ -275,12 +318,12 @@ pub fn validate_with_env(spec: &Value, env: Env) -> Vec<Finding> {
                     MemParse::Ok => {}
                     MemParse::MilliBytes => out.push(Finding::error(
                         "MEMORY_MILLI_UNIT",
-                        &format!("spec{path}[{ci}].resources.{field}.memory"),
+                        format!("spec{path}[{ci}].resources.{field}.memory"),
                         format!("容器内存写成 {mem}（k8s 里 m=千分之一字节），请用 512Mi / 2Gi"),
                     )),
                     MemParse::Invalid => out.push(Finding::warn(
                         "MEMORY_INVALID",
-                        &format!("spec{path}[{ci}].resources.{field}.memory"),
+                        format!("spec{path}[{ci}].resources.{field}.memory"),
                         format!("容器内存 {mem} 不是合法 Quantity（如 2Gi / 2048Mi）"),
                     )),
                 }
@@ -297,7 +340,7 @@ pub fn validate_with_env(spec: &Value, env: Env) -> Vec<Finding> {
             if duration_missing_unit(v) {
                 out.push(Finding::warn(
                     "DURATION_NO_UNIT",
-                    &format!("spec.flinkConfiguration.{key}"),
+                    format!("spec.flinkConfiguration.{key}"),
                     format!("{key}={v} 没有单位，Flink 按毫秒解释；如需 60 秒请写 60s"),
                 ));
             }
@@ -410,7 +453,7 @@ pub fn validate_with_env(spec: &Value, env: Env) -> Vec<Finding> {
                     if looks_secret && env.get("value").is_some() {
                         out.push(Finding::warn(
                             "PLAINTEXT_CREDENTIAL",
-                            &format!("spec{path}[{ci}].env[{ei}]"),
+                            format!("spec{path}[{ci}].env[{ei}]"),
                             format!("{name} 以明文写在 env 里，会进 Git 历史；请改用 secretKeyRef"),
                         ));
                     }
@@ -495,7 +538,378 @@ pub fn validate_with_env(spec: &Value, env: Env) -> Vec<Finding> {
         ));
     }
 
+    // ---------------------------------------------------------- 资源适配
+    //
+    // operator 的 webhook **不**校验这几条，但它们是最隐蔽的 OOM / 调度失败来源：
+    // `spec.jobManager.resource.memory` 是 K8s 的 request/limit，而
+    // `jobmanager.memory.process.size` 是 JVM 进程的总预算。前者小于后者时，
+    // 进程还没到自己的上限就先被 cgroup 干掉，报错却只说 "exit code 137"。
+    for (tpl, label, proc_key, prefix) in [
+        (
+            "jobManager",
+            "JobManager",
+            "jobmanager.memory.process.size",
+            "jm",
+        ),
+        (
+            "taskManager",
+            "TaskManager",
+            "taskmanager.memory.process.size",
+            "tm",
+        ),
+    ] {
+        let res_mem = get(&format!("/{tpl}/resource/memory")).and_then(|v| v.as_str());
+        // flinkConfiguration 是**扁平 map**：键里本身带点（如 state.checkpoints.dir）。
+        // 所以 JSON Pointer 里不能把点换成 `/`——那会去找嵌套对象，永远找不到。
+        let proc_mem = get(&format!("/flinkConfiguration/{proc_key}")).and_then(|v| v.as_str());
+        if let (Some(res), Some(proc)) = (res_mem, proc_mem) {
+            if let (Some(res_b), Some(proc_b)) = (mem_bytes(res), mem_bytes(proc)) {
+                // 留 10% 给容器开销（page cache、JVM 之外的结构）
+                if res_b * 10 < proc_b * 11 {
+                    out.push(Finding::error(
+                        format!("{prefix}_RESOURCE_BELOW_PROCESS"),
+                        format!("spec.{tpl}.resource.memory"),
+                        format!(
+                            "{label}: resource.memory={res} 小于 {proc_key}={proc}（K8s 会给 {res} 设 limit，进程还没到自己的上限就会被 OOMKilled）；建议 ≥ {:.0}Mi 或把 process.size 调小",
+                            (proc_b as f64 * 1.1) / (1024.0 * 1024.0)
+                        ),
+                    ));
+                }
+            }
+        }
+        // podTemplate 里的 limits 也要够：两者同时存在时最小的那个才是真正的天花板
+        if let (Some(proc), Some(limit)) = (
+            proc_mem,
+            get(&format!("/{tpl}/podTemplate/spec/containers"))
+                .and_then(|v| v.as_array())
+                .and_then(|cs| {
+                    cs.iter()
+                        .find_map(|c| c.pointer("/resources/limits/memory"))
+                        .and_then(|v| v.as_str())
+                }),
+        ) {
+            if let (Some(p), Some(l)) = (mem_bytes(proc), mem_bytes(limit)) {
+                if l < p {
+                    out.push(Finding::error(
+                        format!("{prefix}_LIMIT_BELOW_PROCESS"),
+                        format!("spec.{tpl}.podTemplate.spec.containers[].resources.limits.memory"),
+                        format!(
+                            "{label}: limits.memory={limit} 小于 {proc_key}={proc}，容器会被 cgroup 杀掉（137）"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- checkpoint 基线
+    //
+    // 「checkpoint 悄悄失败很久，直到 TM 重启才发现无状态可恢复」是流作业最贵的
+    // 事故类型，而 operator 只在触发/恢复时用到这些配置，**不做任何合理性校验**。
+    let cf = |k: &str| get(&format!("/flinkConfiguration/{k}")).and_then(|v| v.as_str());
+    let upgrade_mode = get("/job/upgradeMode").and_then(|v| v.as_str());
+    // operator 的默认 upgradeMode 是 stateless（不保状态）；只有显式选 savepoint / last-state
+    // 才"必须有 checkpoint 目录"，否则会把大量合法作业判成错误。
+    let needs_state_dir = matches!(upgrade_mode, Some("savepoint") | Some("last-state"));
+    let ckpt_dir = cf("state.checkpoints.dir");
+    let ckpt_interval = cf("execution.checkpointing.interval");
+    let ckpt_timeout = cf("execution.checkpointing.timeout");
+    let ckpt_min_pause = cf("execution.checkpointing.min-pause");
+    let ckpt_on = ckpt_interval.is_some();
+
+    if !is_session && ckpt_dir.is_none() {
+        if needs_state_dir {
+            out.push(Finding::error(
+                "CHECKPOINT_DIR_MISSING",
+                "spec.flinkConfiguration.state.checkpoints.dir",
+                format!(
+                    "upgradeMode={} 但没配 state.checkpoints.dir：作业跑起来也存不下 checkpoint，重启只能空状态恢复",
+                    upgrade_mode.unwrap_or("")
+                ),
+            ));
+        } else if ckpt_on {
+            out.push(Finding::warn(
+                "CHECKPOINT_DIR_MISSING",
+                "spec.flinkConfiguration.state.checkpoints.dir",
+                "开了 checkpointing 却没配 state.checkpoints.dir：checkpoint 会在运行期失败（本地目录重启即丢）",
+            ));
+        }
+    }
+    if !is_session && !ckpt_on && needs_state_dir {
+        out.push(Finding::warn(
+            "CHECKPOINT_DISABLED",
+            "spec.flinkConfiguration.execution.checkpointing.interval",
+            "没有配置 execution.checkpointing.interval：等于不做 checkpoint（只有 savepoint 能救）",
+        ));
+    }
+    if let Some(iv) = ckpt_interval.and_then(parse_duration_secs) {
+        if let Some(to) = ckpt_timeout.and_then(parse_duration_secs) {
+            if to >= iv {
+                out.push(Finding::error(
+                    "CHECKPOINT_TIMEOUT_TOO_LARGE",
+                    "spec.flinkConfiguration.execution.checkpointing.timeout",
+                    format!("timeout（{to:.0}s）≥ interval（{iv:.0}s）：上一次还没超时下一次就开始了，checkpoint 会不断堆积"),
+                ));
+            }
+        }
+        if let Some(mp) = ckpt_min_pause.and_then(parse_duration_secs) {
+            if mp < iv / 2.0 {
+                out.push(Finding::info(
+                    "CHECKPOINT_MIN_PAUSE_SMALL",
+                    "spec.flinkConfiguration.execution.checkpointing.min-pause",
+                    format!("min-pause（{mp:.0}s）小于 interval 的一半（{:.0}s）：连续 checkpoint 可能压满带宽", iv / 2.0),
+                ));
+            }
+        }
+        if iv < 10.0 {
+            out.push(Finding::warn(
+                "CHECKPOINT_INTERVAL_TOO_SMALL",
+                "spec.flinkConfiguration.execution.checkpointing.interval",
+                format!("interval={iv:.0}s 太密：大状态作业会一直卡在 checkpoint 上（建议 ≥30s，或改增量）"),
+            ));
+        }
+    }
+    if let Some(ret) =
+        cf("state.checkpoints.num-retained").and_then(|v| v.trim().parse::<i64>().ok())
+    {
+        if ret < 3 {
+            out.push(Finding::warn(
+                "CHECKPOINT_RETENTION_LOW",
+                "spec.flinkConfiguration.state.checkpoints.num-retained",
+                format!("只保留 {ret} 个 checkpoint：一次损坏就没有可回退的点（建议 ≥3）"),
+            ));
+        }
+    }
+    if let Some(mode) = cf("execution.checkpointing.mode") {
+        let m = mode.trim().to_ascii_uppercase();
+        if m != "EXACTLY_ONCE" && m != "AT_LEAST_ONCE" {
+            out.push(Finding::error(
+                "CHECKPOINT_MODE_INVALID",
+                "spec.flinkConfiguration.execution.checkpointing.mode",
+                format!("只能是 EXACTLY_ONCE / AT_LEAST_ONCE，当前为 {mode}"),
+            ));
+        }
+    }
+    // last-state 升级依赖 HA 元数据：没配 HA 时 operator 会退化成"从最近 checkpoint 恢复"，
+    // 而 newer checkpoint 可能只差一条记录——用户以为"无缝升级"，实际丢数据。
+    if get("/job/upgradeMode").and_then(|v| v.as_str()) == Some("last-state")
+        && cf("high-availability.type").is_none()
+        && cf("high-availability").is_none()
+    {
+        out.push(Finding::error(
+            "HA_MISSING_FOR_LAST_STATE",
+            "spec.flinkConfiguration.high-availability.type",
+            "upgradeMode=last-state 需要 high-availability.type（+ storageDir），否则升级语义会退回 checkpoint",
+        ));
+    }
+    if let Some(rs) = cf("restart-strategy")
+        .or_else(|| cf("restart-strategy.type"))
+        .map(|v| v.trim().to_ascii_lowercase())
+    {
+        if rs == "none" {
+            out.push(Finding::warn(
+                "RESTART_STRATEGY_NONE",
+                "spec.flinkConfiguration.restart-strategy",
+                "restart-strategy=none：TM 一挂作业就彻底停住，生产环境通常应配 fixed-delay / exponential-delay",
+            ));
+        }
+    }
+
+    // ---------------------------------------------------------- 调度面
+    //
+    // 平台给了 podTemplate 编辑能力（`core::scheduling`）之后必须配套的提示：
+    // TM 挤一台节点 / JM 被抢占 / QoS 退化，比代码 bug 更常见，而 operator 的 webhook 一条都不查。
+    let tm_has_anti_affinity = spec
+        .pointer("/taskManager/podTemplate/spec/affinity/podAntiAffinity")
+        .is_some()
+        || spec
+            .pointer("/podTemplate/spec/affinity/podAntiAffinity")
+            .is_some();
+    if let Some(t) = get("/taskManager/replicas").and_then(|v| v.as_i64()) {
+        if t > 1 && !tm_has_anti_affinity {
+            out.push(Finding::info(
+                "TM_NO_ANTI_AFFINITY",
+                "spec.taskManager.podTemplate.spec.affinity",
+                format!(
+                    "{t} 个 TM 但没有 podAntiAffinity：它们可能全落到同一节点，一台机器挂了就全丢"
+                ),
+            ));
+        }
+    }
+    let has_priority = spec
+        .pointer("/jobManager/podTemplate/spec/priorityClassName")
+        .is_some()
+        || spec
+            .pointer("/podTemplate/spec/priorityClassName")
+            .is_some();
+    if !has_priority {
+        out.push(Finding::info(
+            "JM_NO_PRIORITY_CLASS",
+            "spec.jobManager.podTemplate.spec.priorityClassName",
+            "JM 没设 priorityClassName：抢占式节点回收时 JM 可能先被驱逐（整个作业重启）",
+        ));
+    }
+    // requests/limits 必须成对：只写 limits 会被 K8s 反推 requests（让人误以为 QoS=Guaranteed），
+    // 只写 requests 则 Burstable，节点压力时最先被杀。
+    for (tpl, label) in [
+        ("", "podTemplate"),
+        ("/jobManager", "jobManager.podTemplate"),
+        ("/taskManager", "taskManager.podTemplate"),
+    ] {
+        let Some(cs) = spec
+            .pointer(&format!("{tpl}/podTemplate/spec/containers"))
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for c in cs {
+            let res = c.get("resources");
+            let has_req = res.and_then(|r| r.get("requests")).is_some();
+            let has_lim = res.and_then(|r| r.get("limits")).is_some();
+            if has_req != has_lim {
+                out.push(Finding::warn(
+                    "POD_RESOURCES_HALF_SET",
+                    format!("spec.{label}.spec.containers[].resources"),
+                    "requests 与 limits 只写了一个：QoS 会退化成 Burstable，节点压力时先被杀",
+                ));
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- 上游对照
+    //
+    // `kubernetes.operator.*` 是 operator 自己的配置。**写错键名它不会报错，只会静默忽略**，
+    // 现象是"配了没生效"。这里用 upstream 表拦住这类错误（表由 operator 源码生成）。
+    let cfg_keys: Vec<String> = spec
+        .get("flinkConfiguration")
+        .and_then(|c| c.as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    for key in cfg_keys {
+        if !key.starts_with(upstream::K8S_OP_PREFIX) {
+            continue;
+        }
+        if upstream::is_known_operator_key(&key) {
+            continue;
+        }
+        let hint = upstream::looks_like_typo(&key)
+            .map(|k| format!("；最接近的已知键是 {k}"))
+            .unwrap_or_else(|| {
+                "；该键不在 operator 源码的配置键表里（可能是新版本新增，或纯拼错）".to_string()
+            });
+        out.push(Finding::warn(
+            "OPERATOR_KEY_UNKNOWN",
+            format!("spec.flinkConfiguration.{key}"),
+            format!("{key} 不是 operator 认识的配置键，会被静默忽略{hint}"),
+        ));
+    }
+
+    // checkpoint / state / HA / restart 这四组：**只报"疑似拼错"**，不报"未知"。
+    // 因为 Flink 这些前缀下有上百个键，我们只建模了自己校验的那批，
+    // "不在表里"绝大多数是合法的（如 state.backend.rocksdb.localdir）。
+    for key in cfg_keys_for_typo(spec) {
+        if !matches!(
+            upstream::classify(&key),
+            upstream::KeyGroup::Checkpoint | upstream::KeyGroup::State
+        ) {
+            continue;
+        }
+        if let Some(known) = nearest_known(&key) {
+            out.push(Finding::warn(
+                "CONFIG_KEY_LIKELY_TYPO",
+                format!("spec.flinkConfiguration.{key}"),
+                format!("{key} 与已知键 {known} 高度相似，疑似拼错（Flink 对未知键静默忽略）"),
+            ));
+        }
+    }
+
     out
+}
+
+/// 取出 flinkConfiguration 的键（供"疑似拼错"扫描）。
+fn cfg_keys_for_typo(spec: &Value) -> Vec<String> {
+    spec.get("flinkConfiguration")
+        .and_then(|c| c.as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// 在 checkpoint/state 两张自建表里找"高度相似"的已知键。
+///
+/// 判据：公共前缀 ≥12 字符且 ≥ 两侧较短长度的 90%。
+/// 这样"多打一个字母"能抓到，而 `state.backend.rocksdb.localdir` 不会被误判成
+/// `state.backend.type`（公共前缀只有 "state.backend."）。
+fn nearest_known(name: &str) -> Option<&'static str> {
+    // 自己就是表里的键：不算拼错（否则"state.checkpoints.dir" 会跟自己比出 100% 相似）
+    if upstream::CHECKPOINT_KEYS
+        .iter()
+        .chain(upstream::STATE_KEYS.iter())
+        .any(|k| k.key == name)
+    {
+        return None;
+    }
+    let mut best: Option<(&'static str, usize)> = None;
+    for cand in upstream::CHECKPOINT_KEYS
+        .iter()
+        .chain(upstream::STATE_KEYS.iter())
+    {
+        let a: Vec<char> = name.chars().collect();
+        let b: Vec<char> = cand.key.chars().collect();
+        let common = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+        let need = ((a.len().min(b.len()) as f64) * 0.9) as usize;
+        if common >= 12 && common >= need {
+            match best {
+                Some((_, s)) if s >= common => {}
+                _ => best = Some((cand.key, common)),
+            }
+        }
+    }
+    best.map(|(k, _)| k)
+}
+
+/// 把 `1024m` / `2g` / `4GiB` / `1.5G` 解析成字节数。解析不了返回 None（交给别的规则报错）。
+fn mem_bytes(s: &str) -> Option<u64> {
+    let t = s.trim();
+    let num_end = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(t.len());
+    let value: f64 = t[..num_end].parse().ok()?;
+    let unit = t[num_end..].trim().to_ascii_lowercase();
+    let mult: f64 = match unit.as_str() {
+        "" | "b" => 1.0,
+        // Flink 的 MemorySize：`m` 就是 MB（1024*1024），`k/g/t` 同理
+        "k" | "kb" => 1024.0,
+        "m" | "mb" => 1024.0 * 1024.0,
+        "g" | "gb" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "ki" | "kib" => 1024.0,
+        "mi" | "mib" => 1024.0 * 1024.0,
+        "gi" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "ti" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((value * mult) as u64)
+}
+
+/// `60s` / `1 min` / `30` / `500ms` → 秒。
+pub fn parse_duration_secs(s: &str) -> Option<f64> {
+    let t = s.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let num_end = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(t.len());
+    let value: f64 = t[..num_end].parse().ok()?;
+    let unit = t[num_end..].trim();
+    Some(match unit {
+        "" | "ms" => value / 1000.0,
+        "s" | "sec" | "secs" | "second" | "seconds" => value,
+        "m" | "min" | "mins" | "minute" | "minutes" => value * 60.0,
+        "h" | "hour" | "hours" => value * 3600.0,
+        "d" | "day" | "days" => value * 86400.0,
+        _ => return None,
+    })
 }
 
 pub fn has_errors(findings: &[Finding]) -> bool {
@@ -561,7 +975,7 @@ pub fn validate_object_with_env(obj: &Value, env: Env) -> Vec<Finding> {
             if !ok || k.len() > 63 {
                 out.push(Finding::error(
                     "LABEL_INVALID",
-                    &format!("metadata.labels.{k}"),
+                    format!("metadata.labels.{k}"),
                     "label 键值需 ≤63 字符，值只能包含字母数字与 -_.",
                 ));
             }
@@ -881,5 +1295,269 @@ mod tests {
             !outside.iter().any(|f| f.code == "REST_NODEPORT"),
             "集群外不该提示：{outside:?}"
         );
+    }
+
+    // ------------------------------------------------ 资源适配 / checkpoint 基线
+
+    #[test]
+    fn resource_memory_below_process_size_is_error() {
+        let spec = json!({
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "flinkConfiguration": {
+                "jobmanager.memory.process.size": "2g",
+                "taskmanager.memory.process.size": "8g"
+            },
+            "jobManager": { "resource": { "cpu": 1, "memory": "1g" } },
+            "taskManager": { "replicas": 2, "resource": { "cpu": 2, "memory": "8g" } },
+            "job": { "jarURI": "s3://j", "parallelism": 2 }
+        });
+        let f = validate(&spec);
+        // JM：1g < 2g×1.1 → error；TM：8g ≥ 8.8g? 不满足 → 也应报
+        let jm = f
+            .iter()
+            .find(|x| x.code == "jm_RESOURCE_BELOW_PROCESS")
+            .expect("JM 资源不足必须报");
+        assert_eq!(jm.severity, Severity::Error);
+        assert!(jm.message.contains("jobmanager.memory.process.size"));
+    }
+
+    #[test]
+    fn adequate_resource_memory_passes() {
+        let spec = json!({
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "flinkConfiguration": {
+                "jobmanager.memory.process.size": "2g",
+                "taskmanager.memory.process.size": "4g"
+            },
+            "jobManager": { "resource": { "cpu": 1, "memory": "3g" } },
+            "taskManager": { "replicas": 2, "resource": { "cpu": 2, "memory": "5g" } },
+            "job": { "jarURI": "s3://j", "parallelism": 2 }
+        });
+        let f = validate(&spec);
+        assert!(
+            !f.iter().any(|x| x.code == "jm_RESOURCE_BELOW_PROCESS"),
+            "{f:?}"
+        );
+        assert!(
+            !f.iter().any(|x| x.code == "tm_RESOURCE_BELOW_PROCESS"),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn pod_limit_below_process_size_is_error() {
+        let spec = json!({
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "flinkConfiguration": { "taskmanager.memory.process.size": "4g" },
+            "taskManager": {
+                "replicas": 2,
+                "resource": { "cpu": 2, "memory": "5g" },
+                "podTemplate": { "spec": { "containers": [
+                    { "name": "flink-main-container", "resources": { "limits": { "memory": "3g" } } }
+                ] } }
+            },
+            "job": { "jarURI": "s3://j", "parallelism": 2 }
+        });
+        let f = validate(&spec);
+        assert!(
+            f.iter()
+                .any(|x| x.code == "tm_LIMIT_BELOW_PROCESS" && x.severity == Severity::Error),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_timeout_ge_interval_is_error() {
+        let spec = json!({
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "flinkConfiguration": {
+                "state.checkpoints.dir": "s3://b/cp",
+                "execution.checkpointing.interval": "5s",
+                "execution.checkpointing.timeout": "30s"
+            },
+            "job": { "jarURI": "s3://j", "parallelism": 2, "upgradeMode": "last-state" }
+        });
+        let f = validate(&spec);
+        assert!(
+            f.iter()
+                .any(|x| x.code == "CHECKPOINT_TIMEOUT_TOO_LARGE" && x.severity == Severity::Error),
+            "{f:?}"
+        );
+        // 5s 的 interval 也会被提示太密
+        assert!(
+            f.iter().any(|x| x.code == "CHECKPOINT_INTERVAL_TOO_SMALL"),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_retention_low_warns() {
+        let spec = json!({
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "flinkConfiguration": {
+                "state.checkpoints.dir": "s3://b/cp",
+                "state.checkpoints.num-retained": "1"
+            },
+            "job": { "jarURI": "s3://j", "parallelism": 2 }
+        });
+        let f = validate(&spec);
+        assert!(f.iter().any(|x| x.code == "CHECKPOINT_RETENTION_LOW"));
+    }
+
+    #[test]
+    fn last_state_without_ha_is_error() {
+        let spec = json!({
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "flinkConfiguration": {
+                "state.checkpoints.dir": "s3://b/cp",
+                "state.savepoints.dir": "s3://b/sp",
+                "high-availability.storageDir": "s3://b/ha"
+            },
+            "job": { "jarURI": "s3://j", "parallelism": 2, "upgradeMode": "last-state" }
+        });
+        let f = validate(&spec);
+        // 只配了 storageDir 没有 type，也是错的
+        assert!(
+            f.iter()
+                .any(|x| x.code == "HA_MISSING_FOR_LAST_STATE" && x.severity == Severity::Error),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_dir_not_required_for_plain_stateless_job() {
+        // 这是最常见的形态：默认 upgradeMode + 不配 checkpoint 目录
+        let spec = json!({
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "job": { "jarURI": "s3://j", "parallelism": 2 }
+        });
+        let f = validate(&spec);
+        assert!(
+            !f.iter().any(|x| x.code == "CHECKPOINT_DIR_MISSING"),
+            "{f:?}"
+        );
+        assert!(!has_errors(&f), "{f:?}");
+    }
+
+    #[test]
+    fn session_cluster_skips_job_level_checkpoint_rules() {
+        let spec = json!({
+            "mode": "native",
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "flinkConfiguration": { "taskmanager.numberOfTaskSlots": "4" },
+            "taskManager": { "replicas": 2 }
+        });
+        let f = validate(&spec);
+        assert!(
+            !f.iter().any(|x| x.code == "CHECKPOINT_DIR_MISSING"),
+            "{f:?}"
+        );
+        assert!(!f.iter().any(|x| x.code == "CHECKPOINT_DISABLED"), "{f:?}");
+    }
+
+    #[test]
+    fn restart_strategy_none_warns() {
+        let spec = json!({
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "flinkConfiguration": { "restart-strategy": "none" },
+            "job": { "jarURI": "s3://j", "parallelism": 1 }
+        });
+        let f = validate(&spec);
+        assert!(f.iter().any(|x| x.code == "RESTART_STRATEGY_NONE"));
+    }
+
+    /// 上游对照：operator 键写错不会报错，只会静默忽略——必须在提交前拦住。
+    #[test]
+    fn unknown_operator_key_is_flagged_with_a_hint() {
+        let spec = json!({
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "flinkConfiguration": {
+                "kubernetes.operator.reconcile.intervall": "30s",
+                "kubernetes.operator.reconcile.interval": "15s"
+            },
+            "job": { "jarURI": "s3://j", "parallelism": 1 }
+        });
+        let f = validate(&spec);
+        let hit: Vec<_> = f
+            .iter()
+            .filter(|x| x.code == "OPERATOR_KEY_UNKNOWN")
+            .collect();
+        assert_eq!(hit.len(), 1, "只应报拼错的那个：{f:?}");
+        assert!(hit[0].message.contains("intervall"));
+        assert!(
+            hit[0].message.contains("reconcile.interval"),
+            "要给出最近键：{}",
+            hit[0].message
+        );
+    }
+
+    /// 合法键（含 operator 的弃用别名）不能报。
+    #[test]
+    fn known_operator_keys_are_not_flagged() {
+        let spec = json!({
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "flinkConfiguration": {
+                "kubernetes.operator.reconcile.interval": "15s",
+                "kubernetes.operator.job.restart.failed": "true",
+                "kubernetes.operator.reconciler.reschedule.interval": "10s",
+                "pipeline.name": "orders"
+            },
+            "job": { "jarURI": "s3://j", "parallelism": 1 }
+        });
+        let f = validate(&spec);
+        assert!(
+            !f.iter().any(|x| x.code == "OPERATOR_KEY_UNKNOWN"),
+            "合法键被误报：{f:?}"
+        );
+    }
+
+    /// checkpoint 键拼错要提示；但**合法但未建模**的键不能被误报。
+    #[test]
+    fn checkpoint_typos_are_flagged_without_false_positives() {
+        let typo = json!({
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "flinkConfiguration": { "execution.checkpointing.intervall": "60s" },
+            "job": { "jarURI": "s3://j", "parallelism": 1 }
+        });
+        let f = validate(&typo);
+        assert!(
+            f.iter().any(|x| x.code == "CONFIG_KEY_LIKELY_TYPO"
+                && x.message.contains("execution.checkpointing.interval")),
+            "{f:?}"
+        );
+
+        // 合法但本平台没建模的键（rocksdb 子项、snapshot-compression）不能报
+        let ok = json!({
+            "image": "flink:1.19.1", "flinkVersion": "v1_19",
+            "flinkConfiguration": {
+                "state.backend.rocksdb.localdir": "/tmp/rdb",
+                "execution.checkpointing.snapshot-compression": "true",
+                "state.checkpoints.dir": "s3://b/cp"
+            },
+            "job": { "jarURI": "s3://j", "parallelism": 1 }
+        });
+        let f = validate(&ok);
+        assert!(
+            !f.iter().any(|x| x.code == "CONFIG_KEY_LIKELY_TYPO"),
+            "合法键被误报成拼错：{f:?}"
+        );
+    }
+
+    #[test]
+    fn duration_and_memory_helpers() {
+        assert_eq!(parse_duration_secs("60s"), Some(60.0));
+        assert_eq!(parse_duration_secs("5 min"), Some(300.0));
+        assert_eq!(parse_duration_secs("500ms"), Some(0.5));
+        assert_eq!(
+            parse_duration_secs("30"),
+            Some(0.03),
+            "无单位按毫秒（Flink 语义）"
+        );
+        assert_eq!(parse_duration_secs("bogus"), None);
+
+        assert_eq!(mem_bytes("2g"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(mem_bytes("1024m"), Some(1024 * 1024 * 1024));
+        assert_eq!(mem_bytes("1.5GiB"), Some(1610612736));
+        assert_eq!(mem_bytes("nope"), None);
     }
 }

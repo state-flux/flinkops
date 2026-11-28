@@ -88,7 +88,7 @@ pub async fn execute(
     u: AuthUser,
     Json(body): Json<ExecuteBody>,
 ) -> ApiResult<Json<Value>> {
-    let AuthUser { user, .. } = u;
+    let AuthUser { user, headers, .. } = u;
 
     if body.sql.trim().is_empty() {
         return Err(ApiError(Error::BadRequest("SQL 不能为空".into())));
@@ -103,6 +103,35 @@ pub async fn execute(
             .unwrap_or_default(),
     };
     let ns = body.namespace.clone().unwrap_or_else(|| "flink".into());
+
+    // ---- 授权（security-audit：这条路径曾经三样都没有）
+    // 1) 命名空间白名单：ns 在 body 里，路径上没有，rbac 的路径解析看不到它；
+    // 2) 写闸门：`POST /api/sql/execute` 会 CREATE/INSERT/DROP，不是读；
+    // 3) MCP gate：Token 必须带 operate 且范围覆盖该 ns/会话。
+    if let Some(p) = st.principal(&headers).await {
+        if !p.ns_ok(&ns) {
+            return Err(ApiError(Error::Forbidden(format!(
+                "{} 无权在命名空间 {ns} 执行 SQL",
+                p.user
+            ))));
+        }
+    }
+    // 平台只读模式：SQL 执行同样要拦（它不是 GET）
+    if st.cfg.readonly {
+        return Err(ApiError(Error::Forbidden("平台处于只读模式".into())));
+    }
+    crate::mcp_guard::gate(
+        &st,
+        &headers,
+        "flinkops_sql_execute",
+        &ns,
+        &body.session,
+        serde_json::json!({ "sql": body.sql }),
+        true,
+    )
+    .await
+    .map_err(ApiError)?;
+
     let c = st.cluster(&cluster_id).await?;
 
     // 会话集群校验 + 版本判断（SQL Gateway 从 1.16 才有）

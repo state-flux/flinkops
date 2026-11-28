@@ -1,0 +1,702 @@
+{
+  "operator": [
+    {
+      "name": "kubernetes.operator.bluegreen.abort.grace-period",
+      "constant": "BLUEGREEN_ABORT_GRACE_PERIOD",
+      "default": "Duration.ofMinutes(10)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:820"
+    },
+    {
+      "name": "kubernetes.operator.bluegreen.deployment-deletion.delay",
+      "constant": "BLUEGREEN_DEPLOYMENT_DELETION_DELAY",
+      "default": "Duration.ofMillis(0)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:836"
+    },
+    {
+      "name": "kubernetes.operator.bluegreen.reconciliation.reschedule-interval",
+      "constant": "BLUEGREEN_RECONCILIATION_RESCHEDULING_INTERVAL",
+      "default": "Duration.ofSeconds(15)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:828"
+    },
+    {
+      "name": "kubernetes.operator.checkpoint.trigger.grace-period",
+      "constant": "OPERATOR_CHECKPOINT_TRIGGER_GRACE_PERIOD",
+      "default": "Duration.ofMinutes(1)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:146"
+    },
+    {
+      "name": "kubernetes.operator.checkpoint.type",
+      "constant": "OPERATOR_CHECKPOINT_TYPE",
+      "default": "CheckpointType.FULL",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:295"
+    },
+    {
+      "name": "kubernetes.operator.cluster.health-check.checkpoint-progress.enabled",
+      "constant": "OPERATOR_CLUSTER_HEALTH_CHECK_CHECKPOINT_PROGRESS_ENABLED",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:654"
+    },
+    {
+      "name": "kubernetes.operator.cluster.health-check.checkpoint-progress.window",
+      "constant": "OPERATOR_CLUSTER_HEALTH_CHECK_CHECKPOINT_PROGRESS_WINDOW",
+      "default": null,
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:663"
+    },
+    {
+      "name": "kubernetes.operator.cluster.health-check.enabled",
+      "constant": "OPERATOR_CLUSTER_HEALTH_CHECK_ENABLED",
+      "default": "false",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:630"
+    },
+    {
+      "name": "kubernetes.operator.cluster.health-check.restarts.threshold",
+      "constant": "OPERATOR_CLUSTER_HEALTH_CHECK_RESTARTS_THRESHOLD",
+      "default": "64",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:645"
+    },
+    {
+      "name": "kubernetes.operator.cluster.health-check.restarts.window",
+      "constant": "OPERATOR_CLUSTER_HEALTH_CHECK_RESTARTS_WINDOW",
+      "default": "Duration.ofMinutes(2)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:637"
+    },
+    {
+      "name": "kubernetes.operator.cluster.resource-view.refresh-interval",
+      "constant": "REFRESH_CLUSTER_RESOURCE_VIEW",
+      "default": "Duration.ofMinutes(-1)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:788"
+    },
+    {
+      "name": "kubernetes.operator.config.cache.size",
+      "constant": "OPERATOR_CONFIG_CACHE_SIZE",
+      "default": "1000",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:262"
+    },
+    {
+      "name": "kubernetes.operator.config.cache.timeout",
+      "constant": "OPERATOR_CONFIG_CACHE_TIMEOUT",
+      "default": "Duration.ofMinutes(10)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:255"
+    },
+    {
+      "name": "kubernetes.operator.deployment.readiness.timeout",
+      "constant": "DEPLOYMENT_READINESS_TIMEOUT",
+      "default": "Duration.ofMinutes(5)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:209"
+    },
+    {
+      "name": "kubernetes.operator.deployment.rollback.enabled",
+      "constant": "DEPLOYMENT_ROLLBACK_ENABLED",
+      "default": "false",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:202"
+    },
+    {
+      "name": "kubernetes.operator.dynamic.config.check.interval",
+      "constant": "OPERATOR_DYNAMIC_CONFIG_CHECK_INTERVAL",
+      "default": "Duration.ofMinutes(5)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:248"
+    },
+    {
+      "name": "kubernetes.operator.dynamic.config.enabled",
+      "constant": "OPERATOR_DYNAMIC_CONFIG_ENABLED",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:240"
+    },
+    {
+      "name": "kubernetes.operator.dynamic.namespaces.enabled",
+      "constant": "OPERATOR_DYNAMIC_NAMESPACES_ENABLED",
+      "default": "false",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:522"
+    },
+    {
+      "name": "kubernetes.operator.events.exceptions.limit-per-reconciliation",
+      "constant": "OPERATOR_EVENT_EXCEPTION_LIMIT",
+      "default": "10",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:804"
+    },
+    {
+      "name": "kubernetes.operator.events.exceptions.stacktrace-lines",
+      "constant": "OPERATOR_EVENT_EXCEPTION_STACKTRACE_LINES",
+      "default": "5",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:796"
+    },
+    {
+      "name": "kubernetes.operator.exception.field.max.length",
+      "constant": "OPERATOR_EXCEPTION_FIELD_MAX_LENGTH",
+      "default": "2048",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:360"
+    },
+    {
+      "name": "kubernetes.operator.exception.label.mapper",
+      "constant": "OPERATOR_EXCEPTION_LABEL_MAPPER",
+      "default": "new HashMap<>()",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:376"
+    },
+    {
+      "name": "kubernetes.operator.exception.stacktrace.enabled",
+      "constant": "OPERATOR_EXCEPTION_STACK_TRACE_ENABLED",
+      "default": "false",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:344"
+    },
+    {
+      "name": "kubernetes.operator.exception.stacktrace.max.length",
+      "constant": "OPERATOR_EXCEPTION_STACK_TRACE_MAX_LENGTH",
+      "default": "2048",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:352"
+    },
+    {
+      "name": "kubernetes.operator.exception.throwable.list.max.count",
+      "constant": "OPERATOR_EXCEPTION_THROWABLE_LIST_MAX_COUNT",
+      "default": "2",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:368"
+    },
+    {
+      "name": "kubernetes.operator.flink.client.cancel.timeout",
+      "constant": "OPERATOR_FLINK_CLIENT_CANCEL_TIMEOUT",
+      "default": "Duration.ofMinutes(1)",
+      "deprecatedAliases": [
+        "reconciler.flink.cancel.job.timeout"
+      ],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:163"
+    },
+    {
+      "name": "kubernetes.operator.flink.client.timeout",
+      "constant": "OPERATOR_FLINK_CLIENT_TIMEOUT",
+      "default": "Duration.ofSeconds(10)",
+      "deprecatedAliases": [
+        "observer.flink.client.timeout"
+      ],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:154"
+    },
+    {
+      "name": "kubernetes.operator.health.canary.resource.timeout",
+      "constant": "CANARY_RESOURCE_TIMEOUT",
+      "default": "Duration.ofMinutes(1)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:724"
+    },
+    {
+      "name": "kubernetes.operator.health.probe.enabled",
+      "constant": "OPERATOR_HEALTH_PROBE_ENABLED",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:598"
+    },
+    {
+      "name": "kubernetes.operator.health.probe.port",
+      "constant": "OPERATOR_HEALTH_PROBE_PORT",
+      "default": "8085",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:605"
+    },
+    {
+      "name": "kubernetes.operator.ingress.manage",
+      "constant": "OPERATOR_MANAGE_INGRESS",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:812"
+    },
+    {
+      "name": "kubernetes.operator.jm-deployment-recovery.enabled",
+      "constant": "OPERATOR_JM_DEPLOYMENT_RECOVERY_ENABLED",
+      "default": "true",
+      "deprecatedAliases": [
+        "reconciler.jm-deployment-recovery.enabled"
+      ],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:269"
+    },
+    {
+      "name": "kubernetes.operator.jm-deployment.shutdown-ttl",
+      "constant": "OPERATOR_JM_SHUTDOWN_TTL",
+      "default": "Duration.ofDays(1)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:716"
+    },
+    {
+      "name": "kubernetes.operator.jm-deployment.startup.probe.enabled",
+      "constant": "OPERATOR_JM_STARTUP_PROBE_ENABLED",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:732"
+    },
+    {
+      "name": "kubernetes.operator.job.drain-on-savepoint-deletion",
+      "constant": "DRAIN_ON_SAVEPOINT_DELETION",
+      "default": "false",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:763"
+    },
+    {
+      "name": "kubernetes.operator.job.restart.failed",
+      "constant": "OPERATOR_JOB_RESTART_FAILED",
+      "default": "false",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:672"
+    },
+    {
+      "name": "kubernetes.operator.job.savepoint-on-deletion",
+      "constant": "SAVEPOINT_ON_DELETION",
+      "default": "false",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:755"
+    },
+    {
+      "name": "kubernetes.operator.job.submission.timeout",
+      "constant": "OPERATOR_JOB_SUBMISSION_TIMEOUT",
+      "default": "Duration.ofMinutes(10)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:195"
+    },
+    {
+      "name": "kubernetes.operator.job.upgrade.ignore-pending-savepoint",
+      "constant": "JOB_UPGRADE_IGNORE_PENDING_SAVEPOINT",
+      "default": "false",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:225"
+    },
+    {
+      "name": "kubernetes.operator.job.upgrade.inplace-scaling.enabled",
+      "constant": "JOB_UPGRADE_INPLACE_SCALING_ENABLED",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:232"
+    },
+    {
+      "name": "kubernetes.operator.job.upgrade.last-state-fallback.enabled",
+      "constant": "OPERATOR_JOB_UPGRADE_LAST_STATE_FALLBACK_ENABLED",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:574"
+    },
+    {
+      "name": "kubernetes.operator.job.upgrade.last-state.job-cancel.enabled",
+      "constant": "OPERATOR_JOB_UPGRADE_LAST_STATE_CANCEL_JOB",
+      "default": "false",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:590"
+    },
+    {
+      "name": "kubernetes.operator.job.upgrade.last-state.max.allowed.checkpoint.age",
+      "constant": "OPERATOR_JOB_UPGRADE_LAST_STATE_CHECKPOINT_MAX_AGE",
+      "default": null,
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:582"
+    },
+    {
+      "name": "kubernetes.operator.label.selector",
+      "constant": "OPERATOR_LABEL_SELECTOR",
+      "default": null,
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:513"
+    },
+    {
+      "name": "kubernetes.operator.leader-election.enabled",
+      "constant": "OPERATOR_LEADER_ELECTION_ENABLED",
+      "default": "false",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:679"
+    },
+    {
+      "name": "kubernetes.operator.leader-election.lease-duration",
+      "constant": "OPERATOR_LEADER_ELECTION_LEASE_DURATION",
+      "default": "LeaderElectionConfiguration.LEASE_DURATION_DEFAULT_VALUE",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:695"
+    },
+    {
+      "name": "kubernetes.operator.leader-election.lease-name",
+      "constant": "OPERATOR_LEADER_ELECTION_LEASE_NAME",
+      "default": null,
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:687"
+    },
+    {
+      "name": "kubernetes.operator.leader-election.renew-deadline",
+      "constant": "OPERATOR_LEADER_ELECTION_RENEW_DEADLINE",
+      "default": "LeaderElectionConfiguration.RENEW_DEADLINE_DEFAULT_VALUE",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:702"
+    },
+    {
+      "name": "kubernetes.operator.leader-election.retry-period",
+      "constant": "OPERATOR_LEADER_ELECTION_RETRY_PERIOD",
+      "default": "LeaderElectionConfiguration.RETRY_PERIOD_DEFAULT_VALUE",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:709"
+    },
+    {
+      "name": "kubernetes.operator.observer.progress-check.interval",
+      "constant": "OPERATOR_OBSERVER_PROGRESS_CHECK_INTERVAL",
+      "default": "Duration.ofSeconds(10)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:128"
+    },
+    {
+      "name": "kubernetes.operator.observer.rest-ready.delay",
+      "constant": "OPERATOR_OBSERVER_REST_READY_DELAY",
+      "default": "Duration.ofSeconds(10)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:111"
+    },
+    {
+      "name": "kubernetes.operator.periodic.checkpoint.interval",
+      "constant": "PERIODIC_CHECKPOINT_INTERVAL",
+      "default": "\"\"",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:475"
+    },
+    {
+      "name": "kubernetes.operator.periodic.savepoint.interval",
+      "constant": "PERIODIC_SAVEPOINT_INTERVAL",
+      "default": "\"\"",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:460"
+    },
+    {
+      "name": "kubernetes.operator.plugins.listeners.<listener-name>.class",
+      "constant": "PLUGINS_LISTENERS_CLASS",
+      "default": null,
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:497"
+    },
+    {
+      "name": "kubernetes.operator.pod-template.merge-arrays-by-name",
+      "constant": "POD_TEMPLATE_MERGE_BY_NAME",
+      "default": "false",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:740"
+    },
+    {
+      "name": "kubernetes.operator.rate-limiter.limit",
+      "constant": "OPERATOR_RATE_LIMITER_LIMIT",
+      "default": "5",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:566"
+    },
+    {
+      "name": "kubernetes.operator.rate-limiter.refresh-period",
+      "constant": "OPERATOR_RATE_LIMITER_PERIOD",
+      "default": "Duration.ofSeconds(15)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:559"
+    },
+    {
+      "name": "kubernetes.operator.reconcile.interval",
+      "constant": "OPERATOR_RECONCILE_INTERVAL",
+      "default": "Duration.ofSeconds(60)",
+      "deprecatedAliases": [
+        "reconciler.reschedule.interval"
+      ],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:102"
+    },
+    {
+      "name": "kubernetes.operator.reconcile.parallelism",
+      "constant": "OPERATOR_RECONCILE_PARALLELISM",
+      "default": "ConfigurationService.DEFAULT_RECONCILIATION_THREADS_NUMBER",
+      "deprecatedAliases": [
+        "reconciler.max.parallelism"
+      ],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:119"
+    },
+    {
+      "name": "kubernetes.operator.resource.cleanup.force-delete-stuck-pods.enabled",
+      "constant": "OPERATOR_RESOURCE_CLEANUP_FORCE_DELETE_STUCK_PODS",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:182"
+    },
+    {
+      "name": "kubernetes.operator.resource.cleanup.timeout",
+      "constant": "OPERATOR_RESOURCE_CLEANUP_TIMEOUT",
+      "default": "Duration.ofMinutes(5)",
+      "deprecatedAliases": [
+        "reconciler.flink.cluster.shutdown.timeout"
+      ],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:172"
+    },
+    {
+      "name": "kubernetes.operator.resource.deletion.propagation",
+      "constant": "RESOURCE_DELETION_PROPAGATION",
+      "default": "DeletionPropagation.FOREGROUND",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:748"
+    },
+    {
+      "name": "kubernetes.operator.retry.initial.interval",
+      "constant": "OPERATOR_RETRY_INITIAL_INTERVAL",
+      "default": "Duration.ofSeconds(5)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:530"
+    },
+    {
+      "name": "kubernetes.operator.retry.interval.multiplier",
+      "constant": "OPERATOR_RETRY_INTERVAL_MULTIPLIER",
+      "default": "1.5",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:544"
+    },
+    {
+      "name": "kubernetes.operator.retry.max.attempts",
+      "constant": "OPERATOR_RETRY_MAX_ATTEMPTS",
+      "default": "15",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:552"
+    },
+    {
+      "name": "kubernetes.operator.retry.max.interval",
+      "constant": "OPERATOR_RETRY_MAX_INTERVAL",
+      "default": null,
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:537"
+    },
+    {
+      "name": "kubernetes.operator.savepoint.cleanup.enabled",
+      "constant": "OPERATOR_SAVEPOINT_CLEANUP_ENABLED",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:302"
+    },
+    {
+      "name": "kubernetes.operator.savepoint.dispose-on-delete",
+      "constant": "OPERATOR_JOB_SAVEPOINT_DISPOSE_ON_DELETE",
+      "default": "false",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:279"
+    },
+    {
+      "name": "kubernetes.operator.savepoint.format.type",
+      "constant": "OPERATOR_SAVEPOINT_FORMAT_TYPE",
+      "default": "SavepointFormatType.DEFAULT",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:287"
+    },
+    {
+      "name": "kubernetes.operator.savepoint.history.max.age",
+      "constant": "OPERATOR_SAVEPOINT_HISTORY_MAX_AGE",
+      "default": "Duration.ofHours(24)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:328"
+    },
+    {
+      "name": "kubernetes.operator.savepoint.history.max.count",
+      "constant": "OPERATOR_SAVEPOINT_HISTORY_MAX_COUNT",
+      "default": "10",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:312"
+    },
+    {
+      "name": "kubernetes.operator.savepoint.trigger.grace-period",
+      "constant": "OPERATOR_SAVEPOINT_TRIGGER_GRACE_PERIOD",
+      "default": "Duration.ofMinutes(1)",
+      "deprecatedAliases": [
+        "observer.savepoint.trigger.grace-period"
+      ],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:136"
+    },
+    {
+      "name": "kubernetes.operator.session.deletion.block-on-session-jobs",
+      "constant": "BLOCK_ON_SESSION_JOBS",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:780"
+    },
+    {
+      "name": "kubernetes.operator.session.deletion.block-on-unmanaged-jobs",
+      "constant": "BLOCK_ON_UNMANAGED_JOBS",
+      "default": "true",
+      "deprecatedAliases": [
+        "session.block-on-unmanaged-jobs"
+      ],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:771"
+    },
+    {
+      "name": "kubernetes.operator.snapshot.resource.enabled",
+      "constant": "SNAPSHOT_RESOURCE_ENABLED",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:448"
+    },
+    {
+      "name": "kubernetes.operator.startup.stop-on-informer-error",
+      "constant": "OPERATOR_STOP_ON_INFORMER_ERROR",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:612"
+    },
+    {
+      "name": "kubernetes.operator.termination.timeout",
+      "constant": "OPERATOR_TERMINATION_TIMEOUT",
+      "default": "Duration.ofSeconds(DEFAULT_TERMINATION_TIMEOUT_SECONDS)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:622"
+    },
+    {
+      "name": "kubernetes.operator.user.artifacts.allowed-schemes",
+      "constant": "JAR_URI_ALLOWED_SCHEMES",
+      "default": null,
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:393"
+    },
+    {
+      "name": "kubernetes.operator.user.artifacts.base.dir",
+      "constant": "OPERATOR_USER_ARTIFACTS_BASE_DIR",
+      "default": "\"/opt/flink/artifacts\"",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:218"
+    },
+    {
+      "name": "kubernetes.operator.user.artifacts.disallow-restricted-hosts",
+      "constant": "JAR_URI_DISALLOW_RESTRICTED_HOSTS",
+      "default": "true",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:405"
+    },
+    {
+      "name": "kubernetes.operator.user.artifacts.http.header",
+      "constant": "JAR_ARTIFACT_HTTP_HEADER",
+      "default": null,
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:384"
+    },
+    {
+      "name": "kubernetes.operator.user.artifacts.http.socket-timeout",
+      "constant": "JAR_FETCH_SOCKET_TIMEOUT",
+      "default": "Duration.ofSeconds(30)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:415"
+    },
+    {
+      "name": "kubernetes.operator.user.artifacts.http.total-timeout",
+      "constant": "JAR_FETCH_TOTAL_TIMEOUT",
+      "default": "Duration.ofMinutes(5)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:426"
+    },
+    {
+      "name": "kubernetes.operator.user.artifacts.max-size",
+      "constant": "JAR_ARTIFACT_MAX_SIZE",
+      "default": "MemorySize.ofMebiBytes(1024)",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:438"
+    },
+    {
+      "name": "kubernetes.operator.watched.namespaces",
+      "constant": "OPERATOR_WATCHED_NAMESPACES",
+      "default": "Constants.WATCH_ALL_NAMESPACES",
+      "deprecatedAliases": [],
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/KubernetesOperatorConfigOptions.java:505"
+    }
+  ],
+  "flinkRefs": [
+    {
+      "constant": "CheckpointingOptions.CHECKPOINTS_DIRECTORY",
+      "group": "flink",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/validation/DefaultValidator.java:254"
+    },
+    {
+      "constant": "CheckpointingOptions.MAX_RETAINED_CHECKPOINTS",
+      "group": "flink",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/observer/SnapshotObserver.java:55"
+    },
+    {
+      "constant": "CheckpointingOptions.SAVEPOINT_DIRECTORY",
+      "group": "flink",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/FlinkConfigManager.java:67"
+    },
+    {
+      "constant": "ExecutionCheckpointingOptions.CHECKPOINTING_INTERVAL",
+      "group": "execution.checkpointing",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/FlinkConfigBuilder.java:169"
+    },
+    {
+      "constant": "ExecutionCheckpointingOptions.CHECKPOINTING_TIMEOUT",
+      "group": "execution.checkpointing",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/observer/ClusterHealthEvaluator.java:36"
+    },
+    {
+      "constant": "ExecutionCheckpointingOptions.EXTERNALIZED_CHECKPOINT",
+      "group": "execution.checkpointing",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/FlinkConfigBuilder.java:174"
+    },
+    {
+      "constant": "ExecutionCheckpointingOptions.TOLERABLE_FAILURE_NUMBER",
+      "group": "execution.checkpointing",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/observer/ClusterHealthEvaluator.java:37"
+    },
+    {
+      "constant": "HighAvailabilityOptions.HA_CLUSTER_ID",
+      "group": "high-availability",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/FlinkConfigBuilder.java:608"
+    },
+    {
+      "constant": "HighAvailabilityOptions.HA_MODE",
+      "group": "high-availability",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/utils/FlinkUtils.java:348"
+    },
+    {
+      "constant": "HighAvailabilityOptions.HA_STORAGE_PATH",
+      "group": "high-availability",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/reconciler/deployment/ApplicationReconciler.java:279"
+    },
+    {
+      "constant": "HighAvailabilityOptions.HA_ZOOKEEPER_JOBGRAPHS_PATH",
+      "group": "high-availability",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/utils/FlinkUtils.java:238"
+    },
+    {
+      "constant": "HighAvailabilityOptions.HA_ZOOKEEPER_ROOT",
+      "group": "high-availability",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/utils/FlinkUtils.java:209"
+    },
+    {
+      "constant": "JobManagerOptions.BIND_HOST",
+      "group": "jobmanager",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/kubeclient/decorators/FlinkConfMountDecorator.java:167"
+    },
+    {
+      "constant": "JobManagerOptions.JVM_HEAP_MEMORY",
+      "group": "jobmanager",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/validation/DefaultValidator.java:354"
+    },
+    {
+      "constant": "JobManagerOptions.SCHEDULER",
+      "group": "jobmanager",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/service/NativeFlinkService.java:265"
+    },
+    {
+      "constant": "JobManagerOptions.SCHEDULER_MODE",
+      "group": "jobmanager",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/service/StandaloneFlinkService.java:179"
+    },
+    {
+      "constant": "JobManagerOptions.TOTAL_PROCESS_MEMORY",
+      "group": "jobmanager",
+      "origin": "flink-kubernetes-operator/src/main/java/org/apache/flink/kubernetes/operator/config/FlinkConfigBuilder.java:418"
+    }
+  ]
+}

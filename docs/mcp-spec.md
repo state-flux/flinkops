@@ -186,20 +186,34 @@ create table mcp_token (
 | 审批有效期 | 300s |
 | token | 一次性；用后立即失效 |
 | argsHash | `sha256(canonical_json(args))`，审批 A 却执行 B → `approval_invalid` |
-| 谁能批 | 网页登录用户（后续接 RBAC 时限定 `operate` 角色） |
+| 谁能批 | 网页登录用户（admin 区域） |
+| 自审 | 默认允许但审计标记 `selfApproved`；`FLINKOPS_APPROVAL_SELF=forbid` 时禁止 |
 | 超时后 | 状态 `expired`，审计留痕，AI 需重新发起 |
 
-表结构：
+**两条通道共用一张表**
+
+| channel | 谁用 | 批准后怎么生效 |
+|---|---|---|
+| `mcp` | Bearer Token（`gate_write`） | 审批中心回显一次性 token → 客户端带 `X-FlinkOps-Approval` 重试 |
+| `web` | 浏览器会话（`approval::require`） | **重放同一个请求**即生效：动作 + argsHash + target 一致，`approved→used` 原子核销 |
+
+Web 通道刻意不需要"审批人把 token 抄给申请人"：高危动作（删除 / 取消 / 回滚 / 恢复 /
+换镜像 / 大幅扩缩容）由前端在收到 `approval_required:<id>` 后提示去审批，
+批准完再点一次同一个按钮就行，仍然是一次有效 + 5 分钟窗口。
+
+表结构（`channel` 为 v4 迁移新增列，老数据按 `mcp` 处理）：
 
 ```sql
-create table mcp_approval (
+create table flinkops_mcp_approvals (
   id          text primary key,   -- ap_xxx
-  tool        text not null,
+  tool        text not null,      -- 动作名：job.delete / flinkops_suspend …
   args_hash   text not null,
   target      text not null,      -- ns/name
-  actor       text not null,      -- mcp:<token name>
-  token_id    text not null,
+  actor       text not null,      -- mcp:<token name> 或平台账号
+  token_id    text not null,      -- web 通道为空串
+  channel     text,               -- mcp | web
   status      text not null,      -- pending|approved|rejected|expired|used
+  token_hash  text,               -- 一次性 token 的 sha256（web 通道只做审计）
   created_at  text not null,
   decided_at  text,
   decided_by  text
@@ -241,19 +255,23 @@ create table mcp_approval (
 
 ## 7. 审计
 
-每个工具调用写**一条**审计（复用 `audit` 表）：
+每个 MCP 请求写**一条** `mcp.call`（复用 `audit` 表；由 `routes/middleware/audit.rs` 统一落，
+所有工具与所有只读接口都覆盖，不依赖 handler 记得写）：
 
 ```
 action:  mcp.call
 actor:   mcp:<token name>
-target:  <namespace>/<name> 或 "*"
-cluster: <cluster>
-result:  ok | denied | error
-detail:  {"tool":"flinkops_suspend","argsHash":"…","approvalId":"…","tokenId":"…","latencyMs":123,"truncated":false}
-ip:      客户端 IP
+target:  <METHOD> <path>            # 例如 GET /api/jobs/prod/flink/orders
+result:  ok | error                 # 按 HTTP 状态码
+detail:  status=<code> latencyMs=<ms>
+ip:      客户端 IP（X-Forwarded-For 首段 / X-Real-IP；仅展示，不参与鉴权）
 ```
 
-只读工具也记（否则无法回答"AI 看过什么"）。
+- handler 内部的业务动作仍写自己的 `job.suspend` / `job.delete` 等，两者互补：
+  `mcp.call` 回答"AI 调了什么、多快、结果如何"，业务动作回答"对集群做了什么"。
+- 只读工具也记（否则无法回答"AI 看过什么"）。
+- 取 IP 用 `peek`（不扣 QPS）：`authenticate` 会消耗一个令牌，同一个请求在 handler 里
+  还要再消耗一次，重复扣会把 token 的有效配额砍半。
 
 ---
 
@@ -316,9 +334,19 @@ MCP 的 tool 返回里 `isError: true` + 结构化正文；正文沿用平台错
 
 ## 11. 版本与兼容
 
-- `flinkops_mcp_version` 工具返回 `{ "api":"1", "tools":"1", "platform":"0.1.0" }`
-- 破坏性变更（改参数名、删工具、收紧返回）→ `tools` +1
-- MCP server 启动时校验 `/api/version` 在支持区间内，不匹配 → 所有工具返回 `unavailable` 并说明版本差
+- `flinkops_version` 工具返回：
+
+  ```json
+  { "client": { "name": "flinkops-mcp", "version": "0.1.0" },
+    "contract": "1", "protocol": "2024-11-05",
+    "server": { "version": "0.1.0", ... } }
+  ```
+
+  `server` 读不到（平台不可达）时只给客户端信息，**不算调用失败**——
+  排障时"我是谁"和"对面是谁"要能分开看。
+- 破坏性变更（改参数名、删工具、收紧返回）→ `contract` +1
+- `flinkops-mcp --check` 现在会顺带比对平台版本，不一致时打印 warn（不阻断使用）：
+  工具面兼容性无法自动判定，硬失败只会让用户连查都查不了。
 
 ---
 
@@ -397,7 +425,7 @@ docs/
 ```
 token 创建          → fko_pat_e6ab09c3_74678…
 mcp --check         → ok: mcp:mcp-e2e @ http://127.0.0.1:8081
-tools/list          → 17
+tools/list          → 18
 list_jobs           → count=3 truncated=true
 prom 白名单         → 400 bad_request（mysql_global_status_connections）
 越界 models/kafka…  → 403 forbidden

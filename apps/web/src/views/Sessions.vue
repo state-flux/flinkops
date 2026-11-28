@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { confirmDialog } from "../lib/confirm";
 import { computed } from "vue";
+import { parseDurationSecs } from "../lib/sort";
 import { useQuery } from "@tanstack/vue-query";
 import PageHead from "../components/PageHead.vue";
 import Kpi from "../components/Kpi.vue";
@@ -70,27 +71,45 @@ const cols = computed(() => [
   { key: "name", label: t("sess.col.cluster") },
   { key: "ver", label: t("sess.col.versionImage") },
   { key: "jm", label: "JobManager" },
-  { key: "tm", label: t("sess.col.tmPool"), align: "right" as const },
-  { key: "slotUse", label: t("sess.col.slotUse"), align: "right" as const },
+  { key: "tm", label: t("sess.col.tmPool"), align: "right" as const, sortValue: (r: Record<string, unknown>) => (r.tmSort as number | null) ?? null },
+  {
+    key: "slotUse",
+    label: t("sess.col.slotUse"),
+    align: "right" as const,
+    sortValue: (r: Record<string, unknown>) => (r.slotRatio as number | null) ?? null,
+  },
   { key: "sql", label: t("sess.col.sql") },
-  { key: "ttl", label: t("sess.col.ttl") },
+  {
+    key: "ttl",
+    label: t("sess.col.ttl"),
+    // `30m` / `2h` / 未设置：按秒排，不按字符串
+    sortValue: (r: Record<string, unknown>) => (r.ttlSecs as number | null) ?? null,
+  },
   { key: "state", label: t("sess.col.state") },
   { key: "ui", label: "", align: "right" as const },
 ]);
 const rows = computed(() =>
-  items.value.map((s) => ({
-    ...s,
-    jm: `${s.jobManagerCpu ?? "—"}C / ${s.jobManagerMemory ?? "—"}`,
-    tm: `${s.taskManagerReplicas} × ${s.slotsPerTm}`,
-    ver: `${s.flinkVersion ?? "—"} · ${
-      String(s.image ?? "")
-        .split("/")
-        .pop() ?? "—"
-    }`,
-    slotUse: `${s.usedSlots ?? "—"} / ${s.taskManagerReplicas * s.slotsPerTm}`,
-    sql: s.sqlGateway ? t("sess.deployed") : "—",
-    ttl: s.idleTtl ? String(s.idleTtl) : t("sess.unset"),
-  })),
+  items.value.map((s) => {
+    const total = s.taskManagerReplicas * s.slotsPerTm;
+    return {
+      ...s,
+      jm: `${s.jobManagerCpu ?? "—"}C / ${s.jobManagerMemory ?? "—"}`,
+      tm: `${s.taskManagerReplicas} × ${s.slotsPerTm}`,
+      ver: `${s.flinkVersion ?? "—"} · ${
+        String(s.image ?? "")
+          .split("/")
+          .pop() ?? "—"
+      }`,
+      slotUse: `${s.usedSlots ?? "—"} / ${total}`,
+      sql: s.sqlGateway ? t("sess.deployed") : "—",
+      ttl: s.idleTtl ? String(s.idleTtl) : t("sess.unset"),
+      // 显示值是 `2 × 4` / `3 / 8` / `30m` 这类格式串，排序必须用原始数值：
+      // 按字符串排会把 `3 / 8`(37%) 排到 `1 / 2`(50%) 后面。
+      tmSort: total,
+      slotRatio: s.usedSlots == null || total <= 0 ? null : (s.usedSlots as number) / total,
+      ttlSecs: s.idleTtl ? parseDurationSecs(String(s.idleTtl)) : null,
+    };
+  }),
 );
 
 // 空闲槽位与容量建议

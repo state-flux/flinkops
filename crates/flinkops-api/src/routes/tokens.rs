@@ -35,7 +35,10 @@ pub async fn create(
     w: RequireWrite,
     Json(req): Json<CreateToken>,
 ) -> ApiResult<Json<Value>> {
-    let AuthUser { user, .. } = u;
+    let AuthUser { user, headers, .. } = u;
+    // 纵深防御：即使路由层的 admin_area 被跳过（历史上 MCP 分支就是），这里也要判。
+    // Token 管理是"铸钥匙"的动作，必须是真 admin。
+    st.require_admin(&headers).await.map_err(ApiError)?;
     let _w = w;
 
     if req.name.trim().is_empty() {
@@ -106,7 +109,10 @@ pub async fn create(
     })))
 }
 
-pub async fn list(State(st): State<Arc<AppState>>, _u: AuthUser) -> ApiResult<Json<Value>> {
+pub async fn list(State(st): State<Arc<AppState>>, u: AuthUser) -> ApiResult<Json<Value>> {
+    // Token 列表 = 平台凭据清单，只有 admin 能看（MCP Token 需 admin scope）
+    let AuthUser { headers, .. } = u;
+    st.require_admin(&headers).await.map_err(ApiError)?;
     let items: Vec<Value> = st
         .store
         .list_mcp_tokens()
@@ -136,7 +142,10 @@ pub async fn revoke(
     w: RequireWrite,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let AuthUser { user, .. } = u;
+    let AuthUser { user, headers, .. } = u;
+    // 纵深防御：即使路由层的 admin_area 被跳过（历史上 MCP 分支就是），这里也要判。
+    // Token 管理是"铸钥匙"的动作，必须是真 admin。
+    st.require_admin(&headers).await.map_err(ApiError)?;
     let _w = w;
 
     let ok = st.store.revoke_mcp_token(&id).await?;

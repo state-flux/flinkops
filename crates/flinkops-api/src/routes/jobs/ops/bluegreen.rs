@@ -175,9 +175,19 @@ pub async fn blue_green_status(
         if of != name {
             continue;
         }
+        // 字段名以 operator 的 `FlinkBlueGreenDeploymentStatus` 为准（扁平结构）：
+        // `status.blueGreenState` / `status.abortTimestamp` —— 不是 `status.state`。
+        // 早期按 `status.state` 读，页面上永远是"—"（白屏数据，不是没部署）。
         out.push(json!({
             "name": o.pointer("/metadata/name").and_then(|v| v.as_str()),
-            "state": o.pointer("/status/state").and_then(|v| v.as_str()),
+            "state": o
+                .pointer("/status/blueGreenState")
+                .and_then(|v| v.as_str())
+                // 兼容更早/更晚版本：万一挪到 deploymentStatus 里也能读出来
+                .or_else(|| o.pointer("/status/deploymentStatus/state").and_then(|v| v.as_str())),
+            "abortTimestamp": o.pointer("/status/abortTimestamp").and_then(|v| v.as_str()),
+            "readyTimestamp": o.pointer("/status/deploymentReadyTimestamp").and_then(|v| v.as_str()),
+            "savepointTriggerId": o.pointer("/status/savepointTriggerId").and_then(|v| v.as_str()),
             "jobStatus": o.pointer("/status/jobStatus"),
             "error": o.pointer("/status/error").and_then(|v| v.as_str()),
             "createdAt": o.pointer("/metadata/creationTimestamp").and_then(|v| v.as_str()),

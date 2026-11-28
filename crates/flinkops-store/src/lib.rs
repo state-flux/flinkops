@@ -19,10 +19,14 @@ mod alerts;
 mod audit;
 mod catalogs;
 mod jobs;
+mod lease;
 mod mcp;
 mod platform;
 mod profiles;
+mod revisions;
 mod sessions;
+pub use lease::InstanceLease;
+pub use revisions::{JobRevision, JobRevisionDraft};
 pub use users::{hash_password, needs_rehash, verify_password, UserRecord};
 
 const MIGRATIONS: &[&str] = &[
@@ -226,7 +230,39 @@ fn schema_steps() -> Vec<(i64, &'static [&'static str])> {
         "ALTER TABLE flinkops_users ADD COLUMN totp_secret TEXT",
         "ALTER TABLE flinkops_users ADD COLUMN totp_pending TEXT",
     ];
-    vec![(1, MIGRATIONS), (2, V2), (3, V3)]
+    // v4：三件与"生产可托付"直接相关的事
+    //  1) 审批不再只服务 MCP：加 channel 区分 mcp / web（浏览器会话的高危动作也要批）
+    //  2) 作业变更版本表：回滚与复盘不再解析审计自由文本
+    //  3) 单实例租约：watcher / 告警求值 / 清理任务是进程内状态，多副本必须自己收敛
+    const V4: &[&str] = &[
+        "ALTER TABLE flinkops_mcp_approvals ADD COLUMN channel TEXT",
+        "CREATE TABLE IF NOT EXISTS flinkops_job_revisions (
+            id TEXT PRIMARY KEY,
+            cluster TEXT NOT NULL,
+            ns TEXT NOT NULL,
+            name TEXT NOT NULL,
+            rev BIGINT NOT NULL,
+            action TEXT NOT NULL,
+            image TEXT,
+            upgrade_mode TEXT,
+            parallelism BIGINT,
+            tm_replicas BIGINT,
+            spec_hash TEXT,
+            diff_json TEXT,
+            actor TEXT,
+            result TEXT,
+            created_at TEXT NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS flinkops_instance_leases (
+            id TEXT PRIMARY KEY,
+            instance_id TEXT NOT NULL,
+            host TEXT,
+            pid BIGINT,
+            started_at TEXT,
+            heartbeat_at TEXT NOT NULL
+        )",
+    ];
+    vec![(1, MIGRATIONS), (2, V2), (3, V3), (4, V4)]
 }
 
 /// `ADD COLUMN` 重复执行（新库 v1 已建好列）不算失败。
@@ -275,7 +311,10 @@ pub struct McpToken {
     pub revoked_at: Option<String>,
 }
 
-/// MCP 写操作的一次性审批。
+/// 写操作的一次性审批。
+///
+/// `channel` 区分发起方：`mcp`（机器 Token）与 `web`（浏览器会话）。
+/// 两类共用同一张表、同一套一次性语义，审批中心也能一屏看完。
 #[derive(Debug, Clone)]
 pub struct McpApproval {
     pub id: String,
@@ -284,6 +323,7 @@ pub struct McpApproval {
     pub target: String,
     pub actor: String,
     pub token_id: String,
+    pub channel: String,
     pub status: String,
     pub created_at: String,
     pub decided_at: Option<String>,

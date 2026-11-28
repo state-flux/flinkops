@@ -4,6 +4,78 @@
 #![allow(unused_imports)]
 use super::*;
 
+// ---------------------------------------------------------------- 状态丢失守卫
+
+/// 删除 / 取消前的"会不会丢状态"判定。
+///
+/// 为什么必须有：`DELETE` 的语义是"CR 与 operator 记录的检查点/快照历史一起消失"
+/// （operator 文档 `job-management.md` 明确写了），而平台的删除按钮以前连
+/// "要不要先打个 savepoint"都不问一句。这是整个平台最容易造成不可逆损失的入口。
+///
+/// 判定顺序（宁可拦错，不可放错）：
+/// 1. session 集群（没有 `spec.job`）→ 没有作业状态，放行；
+/// 2. `upgradeMode=stateless` → 本来就不带状态，放行；
+/// 3. 最近一次 savepoint 在窗口内 → 状态已落盘，放行；
+/// 4. 其余 → 拦下，要求 `?force=true` 并说明原因。
+pub fn state_loss_risk(obj: &Value, fresh_hours: i64) -> Option<String> {
+    // session 集群没有 spec.job：没有作业状态可丢
+    obj.get("spec").and_then(|s| s.get("job"))?;
+    let mode = crd::s(obj, &["spec", "job", "upgradeMode"]).unwrap_or_else(|| "stateless".into());
+    if mode.eq_ignore_ascii_case("stateless") {
+        return None;
+    }
+    match last_savepoint_age_hours(obj) {
+        Some(h) if h <= fresh_hours as f64 => None,
+        Some(h) => Some(format!(
+            "最近一次 savepoint 是 {h:.1} 小时前（超过 {fresh_hours}h 窗口），现在删除/取消会丢掉这段时间的状态"
+        )),
+        None => Some(format!(
+            "upgradeMode={mode}，但 operator 没记录到任何 savepoint：删除后无法从这个作业的状态恢复"
+        )),
+    }
+}
+
+/// 最近一次 savepoint 距今几小时。CRD 里没有就用 `None`。
+///
+/// operator 写的是 `status.jobStatus.savepointInfo.lastSavepoint`，
+/// 时间戳字段名是 `timeStamp`（大写 S，老版本还可能是 `timestamp`），值是毫秒串。
+fn last_savepoint_age_hours(obj: &Value) -> Option<f64> {
+    let ts = crd::i(
+        obj,
+        &[
+            "status",
+            "jobStatus",
+            "savepointInfo",
+            "lastSavepoint",
+            "timeStamp",
+        ],
+    )
+    .or_else(|| {
+        crd::i(
+            obj,
+            &[
+                "status",
+                "jobStatus",
+                "savepointInfo",
+                "lastSavepoint",
+                "timestamp",
+            ],
+        )
+    })?;
+    if ts <= 0 {
+        return None;
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    Some(((now_ms - ts) as f64 / 3_600_000.0).max(0.0))
+}
+
+/// `?force=true`：用户已经知情并确认"丢状态也继续"。
+#[derive(Deserialize, Default)]
+pub struct ForceOpts {
+    #[serde(default)]
+    pub force: bool,
+}
+
 #[derive(Deserialize)]
 pub struct StateRequest {
     pub running: bool,
@@ -294,15 +366,26 @@ pub async fn savepoint(
 // ---------------------------------------------------------------- 提交作业
 
 /// DELETE /api/jobs/{c}/{ns}/{n} —— 删除 FlinkDeployment（不可逆）
+///
+/// 两道新闸门（改造前都没有）：
+/// 1. **状态守卫**：非 stateless 且没有新鲜 savepoint 时，必须 `?force=true`；
+/// 2. **审批**：高危动作走 `approval::require`（MCP 仍由 token 闸门负责）。
 pub async fn delete_job(
     State(st): State<Arc<AppState>>,
     u: AuthUser,
     w: RequireWrite,
     j: JobTarget,
+    Query(opts): Query<ForceOpts>,
 ) -> ApiResult<Json<Value>> {
     let AuthUser { user, headers, .. } = u;
     let _w = w;
     let JobTarget { cluster, ns, name } = j;
+
+    let c = st.cluster(&cluster).await?;
+    // 先读再闸门：审批单要绑定"这个作业当前是什么状态"，否则批完再改状态就能绕过
+    let (kind, obj) = c.get_any(&ns, &name).await?;
+    let spec = obj.get("spec").cloned().unwrap_or(Value::Null);
+    let risk = state_loss_risk(&obj, st.cfg.savepoint_fresh_hours);
 
     gate(
         &st,
@@ -310,17 +393,69 @@ pub async fn delete_job(
         "flinkops_delete_job",
         &ns,
         &name,
-        json!({ "name": name }),
+        json!({ "name": name, "force": opts.force }),
         true,
     )
     .await?;
-    let c = st.cluster(&cluster).await?;
-    let (kind, _) = c.get_any(&ns, &name).await?;
+    crate::approval::require(
+        &st,
+        &headers,
+        &user,
+        "job.delete",
+        &format!("{ns}/{name}"),
+        &json!({ "name": name, "force": opts.force, "stateLossRisk": risk.is_some() }),
+        true,
+    )
+    .await
+    .map_err(ApiError)?;
+
+    if let Some(reason) = &risk {
+        if !opts.force {
+            st.audit(
+                &user,
+                "job.delete",
+                &name,
+                &cluster,
+                &ns,
+                "denied",
+                Some(format!("state_loss_risk: {reason}")),
+                None,
+            );
+            return Err(ApiError(Error::Conflict(format!(
+                "state_loss_risk:拒绝删除 {name}：{reason}。\n\
+                 先打一个 savepoint（POST …/savepoint），或确认可以丢状态后改用 ?force=true"
+            ))));
+        }
+    }
+
     c.delete_object(&kind, &ns, &name).await?;
     // 删完立刻清索引：否则列表里会留一条点进去 404 的"幽灵行"
     let _ = st.store.delete_job(&cluster, &ns, &name).await;
-    st.audit(&user, "job.delete", &name, &cluster, &ns, "ok", None, None);
-    Ok(Json(json!({ "ok": true, "deleted": name })))
+    // 删除也是一次"变更"：留下 spec 指纹，事后能查到"删掉的是什么"
+    record_revision(
+        &st, &cluster, &ns, &name, "delete", &user, "ok", &spec, None,
+    )
+    .await;
+    st.audit(
+        &user,
+        "job.delete",
+        &name,
+        &cluster,
+        &ns,
+        "ok",
+        Some(format!(
+            "force={} risk={}",
+            opts.force,
+            risk.as_deref().unwrap_or("none")
+        )),
+        None,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": name,
+        "forced": opts.force,
+        "stateLossAcknowledged": risk.is_some() && opts.force,
+    })))
 }
 
 #[derive(Deserialize, Default)]
@@ -329,6 +464,13 @@ pub struct RestoreBody {
     /// 从哪个 savepoint 恢复；留空用 operator 记录的最近一次
     #[serde(default)]
     pub path: Option<String>,
+    /// 允许跳过 savepoint 里存在、但当前作业图里已经没有的算子状态。
+    ///
+    /// 默认 false：**默默允许**会让"改了作业逻辑后恢复"看起来成功，
+    /// 实际丢掉了那部分 keyed state（累计值/去重集合），事后极难发现。
+    /// 必须由人显式打开，并且会在响应里原样回显。
+    #[serde(default)]
+    pub allow_non_restored_state: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -344,15 +486,23 @@ pub struct RollbackBody {
 /// 与"挂起"的区别：`upgradeMode=savepoint` 的作业挂起时会先打一份 savepoint
 /// （占 HDFS、慢几十秒），而 cancel 的语义是"这个作业我不要了/先止损"，
 /// 所以先把 `upgradeMode` 切成 stateless 再 suspend，确保不产生新快照。
+///
+/// 正因为"确保不产生新快照"，它天然是丢状态的动作：非 stateless 作业必须
+/// `?force=true` 才能执行，且同样要过审批。
 pub async fn cancel_job(
     State(st): State<Arc<AppState>>,
     u: AuthUser,
     w: RequireWrite,
     j: JobTarget,
+    Query(opts): Query<ForceOpts>,
 ) -> ApiResult<Json<Value>> {
     let AuthUser { user, headers, .. } = u;
     let _w = w;
     let JobTarget { cluster, ns, name } = j;
+
+    let c = st.cluster(&cluster).await?;
+    let (kind, obj) = c.get_any(&ns, &name).await?;
+    let risk = state_loss_risk(&obj, st.cfg.savepoint_fresh_hours);
 
     gate(
         &st,
@@ -360,12 +510,42 @@ pub async fn cancel_job(
         "flinkops_suspend",
         &ns,
         &name,
-        json!({ "cancel": true }),
+        json!({ "cancel": true, "force": opts.force }),
         true,
     )
     .await?;
-    let c = st.cluster(&cluster).await?;
-    let (kind, obj) = c.get_any(&ns, &name).await?;
+    crate::approval::require(
+        &st,
+        &headers,
+        &user,
+        "job.cancel",
+        &format!("{ns}/{name}"),
+        &json!({ "cancel": true, "force": opts.force, "stateLossRisk": risk.is_some() }),
+        true,
+    )
+    .await
+    .map_err(ApiError)?;
+
+    if let Some(reason) = &risk {
+        if !opts.force {
+            st.audit(
+                &user,
+                "job.cancel",
+                &name,
+                &cluster,
+                &ns,
+                "denied",
+                Some(format!("state_loss_risk: {reason}")),
+                None,
+            );
+            return Err(ApiError(Error::Conflict(format!(
+                "state_loss_risk:拒绝取消 {name}：{reason}。\n\
+                 要保留状态请改用「挂起」（会先打 savepoint），或确认丢状态后加 ?force=true"
+            ))));
+        }
+    }
+
+    let spec_before = obj.get("spec").cloned().unwrap_or(Value::Null);
     let rv = crd::s(&obj, &["metadata", "resourceVersion"]).unwrap_or_default();
     let before = crd::s(&obj, &["spec", "job", "upgradeMode"]).unwrap_or_default();
     c.patch_merge_cas(
@@ -377,6 +557,21 @@ pub async fn cancel_job(
     )
     .await?;
     refresh_index(&st, &cluster, &ns, &name).await;
+    record_revision(
+        &st,
+        &cluster,
+        &ns,
+        &name,
+        "cancel",
+        &user,
+        "ok",
+        &spec_before,
+        Some(&spec_after(
+            &spec_before,
+            &json!({ "spec": { "job": { "state": "suspended", "upgradeMode": "stateless" } } }),
+        )),
+    )
+    .await;
     st.audit(
         &user,
         "job.cancel",
@@ -385,7 +580,9 @@ pub async fn cancel_job(
         &ns,
         "ok",
         Some(format!(
-            "cancel: state→suspended, upgradeMode {before}→stateless（不保留状态）"
+            "cancel: state→suspended, upgradeMode {before}→stateless（不保留状态）force={} risk={}",
+            opts.force,
+            risk.as_deref().unwrap_or("none")
         )),
         None,
     );
@@ -394,14 +591,16 @@ pub async fn cancel_job(
         "state": "suspended",
         "upgradeMode": "stateless",
         "previousUpgradeMode": before,
+        "stateLossAcknowledged": risk.is_some() && opts.force,
         "note": "已取消：不会产生新的 savepoint；要保留状态请改用「挂起」",
     })))
 }
 
 /// POST /api/jobs/{c}/{ns}/{n}/rollback —— 回滚镜像
 ///
-/// 不传 `image` 时从审计里的 `job.upgrade` 记录找"上一个不同的镜像"，
-/// 这样"刚升级完发现不对"可以一键回退，而不是让运维去翻聊天记录。
+/// 不传 `image` 时从**变更版本表**（`flinkops_job_revisions`）里找"上一个不同的镜像"。
+/// 改造前是翻审计 detail 的 `image=` 文本：按 500 条截断、改文案就断链、
+/// 换个说法（比如 `rollback` 自己写的 detail）就查不到。现在查的是结构化事实。
 pub async fn rollback(
     State(st): State<Arc<AppState>>,
     u: AuthUser,
@@ -440,29 +639,15 @@ pub async fn rollback(
         .filter(|s| !s.is_empty())
     {
         Some(img) => img.to_string(),
-        None => {
-            let entries = st.store.list_audit(500).await?;
-            entries
-                .iter()
-                .filter(|e| {
-                    e.action == "job.upgrade"
-                        && e.target == name
-                        && e.cluster == cluster
-                        && e.namespace == ns
-                })
-                .filter_map(|e| e.detail.as_deref())
-                .filter_map(|d| {
-                    d.split_whitespace()
-                        .find_map(|kv| kv.strip_prefix("image="))
-                        .map(str::to_string)
-                })
-                .find(|img| *img != cur_image)
-                .ok_or_else(|| {
-                    ApiError(Error::Conflict(format!(
-                        "{name} 没有可回滚的历史镜像（审计里没找到 job.upgrade），请显式传 image"
-                    )))
-                })?
-        }
+        None => st
+            .store
+            .previous_image(&cluster, &ns, &name, &cur_image)
+            .await?
+            .ok_or_else(|| {
+                ApiError(Error::Conflict(format!(
+                    "{name} 没有可回滚的历史镜像（版本表里没有更早的成功变更），请显式传 image"
+                )))
+            })?,
     };
     if target == cur_image {
         return Err(ApiError(Error::Conflict(format!(
@@ -470,6 +655,19 @@ pub async fn rollback(
         ))));
     }
 
+    crate::approval::require(
+        &st,
+        &headers,
+        &user,
+        "job.rollback",
+        &format!("{ns}/{name}"),
+        &json!({ "image": body.image, "resolved": target }),
+        true,
+    )
+    .await
+    .map_err(ApiError)?;
+
+    let spec_before = obj.get("spec").cloned().unwrap_or(Value::Null);
     patch_cas(
         &c,
         crd::KIND_DEPLOYMENT,
@@ -479,6 +677,21 @@ pub async fn rollback(
     )
     .await?;
     refresh_index(&st, &cluster, &ns, &name).await;
+    record_revision(
+        &st,
+        &cluster,
+        &ns,
+        &name,
+        "rollback",
+        &user,
+        "ok",
+        &spec_before,
+        Some(&spec_after(
+            &spec_before,
+            &json!({ "spec": { "image": target, "job": { "upgradeMode": "savepoint" } } }),
+        )),
+    )
+    .await;
     st.audit(
         &user,
         "job.rollback",
@@ -545,7 +758,7 @@ pub async fn restore(
         ],
     );
 
-    let path = match path_in {
+    let path = match path_in.as_deref() {
         Some(p) => p.trim().to_string(),
         None => last_sp.ok_or_else(|| {
             ApiError(Error::Conflict(format!(
@@ -571,7 +784,39 @@ pub async fn restore(
     let already_suspended = crd::s(&obj, &["spec", "job", "state"])
         .map(|s| s.eq_ignore_ascii_case("suspended"))
         .unwrap_or(false);
+
+    // 恢复会让作业先停机再重建：审批绑定的是"这个路径 + 这个作业"，
+    // 挂起之后人再批一次没意义，所以闸门放在最前面。
+    crate::approval::require(
+        &st,
+        &headers,
+        &user,
+        "job.restore",
+        &format!("{ns}/{name}"),
+        &json!({ "savepointPath": path_in, "resolved": path }),
+        true,
+    )
+    .await
+    .map_err(ApiError)?;
+
+    let spec_before = obj.get("spec").cloned().unwrap_or(Value::Null);
     let mut phases: Vec<String> = Vec::new();
+
+    // 恢复前的拓扑兼容性提示：并行度变了 + 不允许跳过状态 = operator 会直接失败在
+    // "Cannot map savepoint state to the new job graph"。提前说清楚，别让人等 3 分钟。
+    let parallelism_now = crd::i(&obj, &["spec", "job", "parallelism"]);
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(p) = parallelism_now {
+        if p <= 0 {
+            warnings.push("并行度 <= 0：恢复会失败，请先修正 spec.job.parallelism".into());
+        }
+    }
+    if body.allow_non_restored_state {
+        warnings.push(
+            "allowNonRestoredState=true：savepoint 里存在但当前作业图没有的算子状态会被**丢弃**（累计值/去重集合会丢）"
+                .into(),
+        );
+    }
 
     if !already_suspended {
         patch_cas(
@@ -598,7 +843,11 @@ pub async fn restore(
         crd::KIND_DEPLOYMENT,
         &ns,
         &name,
-        json!({ "spec": { "job": { "initialSavepointPath": path, "state": "running" } } }),
+        json!({ "spec": { "job": {
+            "initialSavepointPath": path,
+            "allowNonRestoredState": body.allow_non_restored_state,
+            "state": "running"
+        } } }),
     )
     .await?;
     phases.push("start".into());
@@ -606,6 +855,25 @@ pub async fn restore(
     // 等作业真的起来：jobId 变化才算"从指定 savepoint 重建"。
     let confirmed = wait_job_restarted(&c, &ns, &name, job_id_before.as_deref(), 180).await;
     refresh_index(&st, &cluster, &ns, &name).await;
+    record_revision(
+        &st,
+        &cluster,
+        &ns,
+        &name,
+        "restore",
+        &user,
+        if confirmed { "ok" } else { "error" },
+        &spec_before,
+        Some(&spec_after(
+            &spec_before,
+            &json!({ "spec": { "job": {
+                "initialSavepointPath": path,
+                "allowNonRestoredState": body.allow_non_restored_state,
+                "state": "running"
+            } } }),
+        )),
+    )
+    .await;
     st.audit(
         &user,
         "job.restore",
@@ -614,7 +882,8 @@ pub async fn restore(
         &ns,
         if confirmed { "ok" } else { "error" },
         Some(format!(
-            "from={path} upgradeMode={mode} phases={} confirmed={confirmed}",
+            "from={path} upgradeMode={mode} allowNonRestoredState={} phases={} confirmed={confirmed}",
+            body.allow_non_restored_state,
             phases.join(" → ")
         )),
         None,
@@ -623,12 +892,87 @@ pub async fn restore(
         "ok": true,
         "from": path,
         "upgradeMode": mode,
+        "allowNonRestoredState": body.allow_non_restored_state,
         "confirmed": confirmed,
         "phases": phases,
+        "warnings": warnings,
         "note": if confirmed {
             "已从指定 savepoint 重建，并确认作业已运行"
         } else {
             "已提交恢复（挂起 → 写路径 → 启动），但 180s 内没观察到新 jobId，请到详情页确认状态"
         },
     })))
+}
+
+#[cfg(test)]
+mod state_loss_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn job(mode: &str, sp_ts: Option<i64>) -> Value {
+        let mut obj = json!({
+            "spec": {
+                "image": "repo/app:1",
+                "job": { "jarURI": "s3://b/j.jar", "parallelism": 2, "upgradeMode": mode, "state": "running" }
+            },
+            "status": { "jobStatus": { "state": "RUNNING" } }
+        });
+        if let Some(ts) = sp_ts {
+            obj["status"]["jobStatus"]["savepointInfo"] = json!({ "lastSavepoint": { "id": 3, "location": "s3://b/sp/3", "timeStamp": ts.to_string() } });
+        }
+        obj
+    }
+
+    fn hours_ago(h: f64) -> i64 {
+        chrono::Utc::now().timestamp_millis() - (h * 3_600_000.0) as i64
+    }
+
+    #[test]
+    fn stateless_job_has_nothing_to_lose() {
+        assert!(state_loss_risk(&job("stateless", None), 24).is_none());
+    }
+
+    #[test]
+    fn session_cluster_has_no_job_state() {
+        let obj = json!({ "spec": { "image": "x:1", "mode": "native" } });
+        assert!(state_loss_risk(&obj, 24).is_none());
+    }
+
+    #[test]
+    fn no_savepoint_at_all_is_risky() {
+        let reason = state_loss_risk(&job("savepoint", None), 24).expect("必须拦");
+        assert!(reason.contains("savepoint"), "{reason}");
+    }
+
+    #[test]
+    fn fresh_savepoint_lets_delete_through() {
+        assert!(state_loss_risk(&job("savepoint", Some(hours_ago(0.5))), 24).is_none());
+    }
+
+    #[test]
+    fn stale_savepoint_is_risky_with_age_in_message() {
+        let reason =
+            state_loss_risk(&job("last-state", Some(hours_ago(30.0))), 24).expect("必须拦");
+        assert!(reason.contains("30.") || reason.contains("29."), "{reason}");
+        assert!(reason.contains("小时前"), "{reason}");
+    }
+
+    /// 老 operator 可能写 `timestamp`（全小写）；不能因为没有 `timeStamp` 就判成"没快照"。
+    #[test]
+    fn lowercase_timestamp_field_is_understood() {
+        let obj = json!({
+            "spec": { "job": { "upgradeMode": "savepoint" } },
+            "status": { "jobStatus": { "savepointInfo": {
+                "lastSavepoint": { "id": 1, "timestamp": hours_ago(1.0).to_string() }
+            } } }
+        });
+        assert!(state_loss_risk(&obj, 24).is_none());
+    }
+
+    /// 时间戳在未来（时钟漂移）→ 不能因为负数就判"很久以前"。
+    #[test]
+    fn future_savepoint_timestamp_is_fresh() {
+        let future = hours_ago(-2.0);
+        assert!(state_loss_risk(&job("savepoint", Some(future)), 24).is_none());
+    }
 }

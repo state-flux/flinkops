@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use flinkops_core as core;
 use flinkops_flink_rest::{LogTarget, LIVE_METRICS};
-use flinkops_types::{crd, now_rfc3339, Error, JobDetail, LiveMetrics, Severity};
+use flinkops_types::{crd, now_rfc3339, Error, HealthReport, JobDetail, LiveMetrics, Severity};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -199,6 +199,61 @@ async fn refresh_index(st: &Arc<AppState>, cluster: &str, ns: &str, name: &str) 
             st.mark_index_fresh();
         }
         Err(e) => warn!(cluster = %cluster, job = %name, error = %e, "index refresh skipped"),
+    }
+}
+
+/// 记一条作业变更（revision）：spec 指纹 + 字段级差异 + 关键字段快照。
+///
+/// 这张表是**回滚与复盘的唯一事实源**：以前回滚要从审计 detail 里
+/// `split_whitespace().find(image=)`，改一句文案就断链（见 store::revisions）。
+///
+/// 写失败只告警、不让主流程失败：变更已经落到集群了，因为"记账"失败返回 500
+/// 会让用户以为没执行，从而再点一次（那才是真事故）。
+#[allow(clippy::too_many_arguments)]
+async fn record_revision(
+    st: &Arc<AppState>,
+    cluster: &str,
+    ns: &str,
+    name: &str,
+    action: &str,
+    actor: &str,
+    result: &str,
+    before: &Value,
+    after: Option<&Value>,
+) -> Option<i64> {
+    let after = after.cloned().unwrap_or_else(|| before.clone());
+    let diff = core::diff(before, &after);
+    let draft = flinkops_store::JobRevisionDraft {
+        cluster: cluster.to_string(),
+        ns: ns.to_string(),
+        name: name.to_string(),
+        action: action.to_string(),
+        image: crd::s(&after, &["image"]),
+        upgrade_mode: crd::s(&after, &["job", "upgradeMode"]),
+        parallelism: crd::i(&after, &["job", "parallelism"]),
+        tm_replicas: crd::i(&after, &["taskManager", "replicas"]),
+        spec_hash: crate::mcp_guard::args_hash(&after),
+        diff_json: serde_json::to_string(&diff).ok(),
+        actor: actor.to_string(),
+        result: result.to_string(),
+    };
+    match st.store.record_job_revision(&draft).await {
+        Ok(rev) => Some(rev),
+        Err(e) => {
+            warn!(cluster = %cluster, job = %name, error = %e, "record job revision failed");
+            None
+        }
+    }
+}
+
+/// 把 `spec` 与一份 merge patch 合起来，得到"变更后的 spec"（只用于记账与展示）。
+fn spec_after(before: &Value, patch: &Value) -> Value {
+    match (before.as_object(), patch.as_object()) {
+        (_, Some(patch_obj)) => {
+            let spec_patch = patch_obj.get("spec").cloned().unwrap_or(Value::Null);
+            core::merge(before, &spec_patch)
+        }
+        _ => before.clone(),
     }
 }
 
