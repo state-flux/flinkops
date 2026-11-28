@@ -82,6 +82,8 @@ jobs:
   dist:
     name: dist / ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    # soft 目标（macOS）失败不阻塞发布：runner 可用性问题不该拖住整个版本
+    continue-on-error: ${{ matrix.soft || false }}
     needs: verify
     strategy:
       fail-fast: false
@@ -95,12 +97,16 @@ jobs:
             target: aarch64-unknown-linux-gnu
             arch: aarch64
             formats: tar.gz,deb,appimage
+          # macOS runner 经常排队/不可用（v0.2.0 就卡在 queued 与 cancelled 上），
+          # 因此标 soft：失败不阻塞 release 发布；缺哪个包会在 Release 说明里体现。
           - runner: macos-13
             target: x86_64-apple-darwin
             formats: tar.gz
+            soft: true
           - runner: macos-14
             target: aarch64-apple-darwin
             formats: tar.gz
+            soft: true
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             formats: zip,setup
