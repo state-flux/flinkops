@@ -324,23 +324,42 @@ jobs:
       - name: create / update release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.verify.outputs.tag }}
           VERSION: ${{ needs.verify.outputs.version }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
           set -euo pipefail
-          FLAGS=""
-          if [ "$PRERELEASE" = "true" ]; then FLAGS="--prerelease"; else FLAGS="--latest"; fi
+          echo "tag=$TAG version=$VERSION prerelease=$PRERELEASE repo=$GH_REPO"
+          gh --version | head -1
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-            gh release edit "$TAG" --title "FlinkOps $VERSION" \
-              --notes-file dist/RELEASE_NOTES.md $FLAGS
+            echo "== release 已存在，改为更新 =="
+            # 1) 先更新说明/标题（**这一步失败就是失败**：说明是发布的主体内容）
+            # 不传 --latest：GitHub 自动把"最新的非预发布"标为 Latest，
+            # 而 --latest 在个别 gh 版本上不被 edit 子命令接受（v0.2.0 曾卡在这里）。
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --title "FlinkOps $VERSION" \
+                --notes-file dist/RELEASE_NOTES.md --prerelease
+            else
+              gh release edit "$TAG" --title "FlinkOps $VERSION" \
+                --notes-file dist/RELEASE_NOTES.md
+            fi
+            # 2) 再补资产：单个文件上传失败不该回滚说明（资产可能已在位/被 CDN 锁）
+            for f in dist/*; do
+              base="$(basename "$f")"
+              if gh release upload "$TAG" "$f" --clobber; then
+                echo "ok: $base"
+              else
+                echo "::warning::上传失败（可能已在位）：$base"
+              fi
+            done
           else
-            gh release create "$TAG" dist/* \
-              --title "FlinkOps $VERSION" \
-              --notes-file dist/RELEASE_NOTES.md \
-              --verify-tag $FLAGS
+            echo "== release 不存在，创建 =="
+            args=(--title "FlinkOps $VERSION" --notes-file dist/RELEASE_NOTES.md --verify-tag)
+            [ "$PRERELEASE" = "true" ] && args+=(--prerelease)
+            gh release create "$TAG" dist/* "${args[@]}"
           fi
+
           gh release view "$TAG" --json url,assets \
             --jq '"release: " + .url + " assets=" + (.assets|length|tostring)'
