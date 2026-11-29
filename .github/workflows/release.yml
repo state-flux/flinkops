@@ -222,6 +222,9 @@ jobs:
   image:
     name: image / buildx push (multi-arch)
     runs-on: ubuntu-latest
+    # 镜像不产出 Release 资产：慢/失败不该让整条发布失败
+    continue-on-error: true
+    timeout-minutes: 75
     needs: verify
     steps:
       - uses: actions/checkout@v5
@@ -259,7 +262,8 @@ jobs:
   chart:
     name: chart / package + push OCI
     runs-on: ubuntu-latest
-    needs: [verify, image]
+    # 只依赖 verify：镜像多架构构建曾跑 40+ 分钟，把 chart → publish 全卡住（v0.2.1 实测）
+    needs: [verify]
     steps:
       - uses: actions/checkout@v5
 
