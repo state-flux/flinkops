@@ -913,7 +913,7 @@ impl SqlGateway {
     /// `execution.target=remote` + `rest.address` + `rest.port`。
     pub async fn open_session(&self, props: serde_json::Value) -> Result<String> {
         let v = self
-            .post("/v1/sessions", serde_json::json!({ "properties": {} }))
+            .post("/v1/sessions", serde_json::json!({ "properties": props }))
             .await?;
         v.get("sessionHandle")
             .and_then(|x| x.as_str())
