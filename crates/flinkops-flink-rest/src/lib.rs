@@ -905,7 +905,13 @@ impl SqlGateway {
     }
 
     /// 开一个 SQL 会话，返回 session handle。
-    pub async fn open_session(&self) -> Result<String> {
+    /// 打开一个 SQL 会话。
+    ///
+    /// `props` 决定这条会话**在哪个集群上跑**：不传（或空对象）时网关用它自己的
+    /// 本地上下文，`fetchResults` 必然失败（实测 SQL Gateway 1.16 返回
+    /// `SqlGatewayException: Failed to fetchResults`）。远端执行至少要：
+    /// `execution.target=remote` + `rest.address` + `rest.port`。
+    pub async fn open_session(&self, props: serde_json::Value) -> Result<String> {
         let v = self
             .post("/v1/sessions", serde_json::json!({ "properties": {} }))
             .await?;
@@ -933,7 +939,9 @@ impl SqlGateway {
     pub async fn fetch(&self, session: &str, op: &str, max_rows: usize) -> Result<SqlResult> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         let mut uri = format!(
-            "{}/v1/sessions/{session}/operations/{op}/result/0?rowFormat=JSON",
+            // 不要带 `?rowFormat=JSON`：这个参数是 Flink 1.17+ 才有的，1.16 的
+            // FetchResultsHandler 收到它会直接抛异常（实测 500 "Failed to fetchResults"）。
+            "{}/v1/sessions/{session}/operations/{op}/result/0",
             self.base
         );
         let mut columns: Vec<String> = Vec::new();

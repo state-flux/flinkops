@@ -65,7 +65,7 @@ pub(crate) async fn gw_session(
             }
         }
     }
-    let h = gw.open_session().await?;
+    let h = gw.open_session(serde_json::json!({})).await?;
     st.sql_sessions
         .write()
         .await
@@ -174,7 +174,15 @@ pub async fn execute(
     }
     let max_rows = body.max_rows.unwrap_or(200);
 
-    let session = gw.open_session().await?;
+    // 会话必须绑定到目标集群：`execution.target=remote` + `rest.address/port`。
+    // 不绑定时网关在自己的本地上下文里跑，fetchResults 直接 500（实测）。
+    let jm_svc = format!("{}-rest", body.session);
+    let props = serde_json::json!({
+        "execution.target": "remote",
+        "rest.address": jm_svc,
+        "rest.port": "8081",
+    });
+    let session = gw.open_session(props).await?;
     let mut result: Option<flinkops_flink_rest::SqlResult> = None;
     let mut outcomes: Vec<Value> = Vec::with_capacity(statements.len());
 

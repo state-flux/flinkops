@@ -150,7 +150,7 @@ pub(crate) async fn run_on_gateway(
     let host = c.api_host.clone().unwrap_or_else(|| "127.0.0.1".into());
     let gw = SqlGateway::new(format!("http://{host}:{port}"), st.http.clone());
 
-    let handle = gw.open_session().await?;
+    let handle = gw.open_session(serde_json::json!({})).await?;
     let op = match gw.execute(&handle, sql_text).await {
         Ok(o) => o,
         Err(e) => {
