@@ -309,67 +309,25 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: generate notes + authoritative checksums
+      - name: generate release notes
         run: |
           set -euo pipefail
           python3 scripts/release_notes.py \
             --version "${{ needs.verify.outputs.version }}" \
             --dist dist \
             --out dist/RELEASE_NOTES.md
-          rm -f dist/SHA256SUMS.txt
-          (cd dist && sha256sum \
-            $(ls | grep -vE '^(SHA256SUMS\.txt|RELEASE_NOTES\.md)$|\.sha256$' | sort) > SHA256SUMS.txt)
-          echo "== artifacts =="
           ls -lh dist
-          echo "== warnings =="
-          # 缺平台要让发版失败，而不是静默少产物
-          # 必需产物：**必须与 dist 矩阵一致**（曾经硬编码要求 macOS 包，
-          # 而 macOS runner 拿不到 → 这一步直接 error 退出，整个 Release 发不出来）。
-          # macOS 目前不可用，因此它的两条只告警不失败；runner 恢复后把 REQUIRE_MACOS=1 打开。
-          REQUIRE_MACOS="${REQUIRE_MACOS:-0}"
-          required=(
-            'x86_64-unknown-linux-gnu.tar.gz' '_amd64.deb' 'x86_64-unknown-linux-gnu.AppImage'
-            'aarch64-unknown-linux-gnu.tar.gz' '_arm64.deb' 'aarch64-unknown-linux-gnu.AppImage'
-            'x86_64-pc-windows-msvc.zip' 'x86_64-pc-windows-msvc-setup.exe'
-            '-src.tar.gz' '-src.zip' '.tgz'
-            'x86_64-unknown-linux-gnu.tar.gz.sha256' 'flinkops_'
-            '-setup.exe.sha256' '-src.zip.sha256'
-          )
-          optional=('x86_64-apple-darwin.tar.gz' 'aarch64-apple-darwin.tar.gz')
-          for pat in "${required[@]}"; do
-            if ! ls dist/ | grep -q "$pat"; then
-              echo "::error::缺少产物 *${pat}"
-              exit 1
-            fi
-          done
-          for pat in "${optional[@]}"; do
-            if ls dist/ | grep -q "$pat"; then
-              echo "ok: macOS 产物 *${pat}"
-            elif [ "$REQUIRE_MACOS" = "1" ]; then
-              echo "::error::缺少产物 *${pat}（REQUIRE_MACOS=1）"
-              exit 1
-            else
-              echo "::warning::本版没有 *${pat}（macOS runner 不可用，已在 CHANGELOG 注明）"
-            fi
-          done
 
-      - name: verify notes cover every artifact
+      # 产物清单 / 覆盖度 / 权威校验和：逻辑都在脚本里（可本地跑、报错带文件名）。
+      # 清单单一事实来源：.github/release-artifacts.json（改矩阵只改那里）。
+      # macOS runner 目前不可用 → 它的两条按 optional 处理；恢复后加 --require-macos。
+      - name: assemble + verify artifacts
         run: |
           set -euo pipefail
-          missing=0
-          for f in dist/*; do
-            base=$(basename "$f")
-            case "$base" in
-              SHA256SUMS.txt|RELEASE_NOTES.md|*.sha256|*.build-info.json) continue ;;
-            esac
-            if ! grep -qF "$base" dist/RELEASE_NOTES.md; then
-              echo "::error::发行说明里没有 $base"
-              missing=1
-            fi
-          done
-          [ "$missing" -eq 0 ] || exit 1
-          echo "notes 覆盖了全部产物"
-
+          python3 scripts/release_assemble.py \
+            --dist dist \
+            --version "${{ needs.verify.outputs.version }}" \
+            --spec .github/release-artifacts.json
       - name: create / update release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
