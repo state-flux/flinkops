@@ -111,7 +111,6 @@ cd apps/web && npm install && npm run dev               # :5173，/api 与 /prox
 |---|---|---|
 | Linux x86_64 / arm64 | `flinkops-<ver>-<triple>.tar.gz` | `tar -xzf … && ./start.sh` |
 | Debian / Ubuntu | `flinkops_<ver>_amd64.deb` / `_arm64.deb` | `dpkg -i`，systemd unit |
-| macOS Intel / Apple Silicon | `flinkops-<ver>-<triple>.tar.gz` | `tar -xzf … && ./start.sh` |
 | Windows x86_64 | `.zip`（便携） / `-setup.exe`（安装包） | 解压双击 `flinkops.exe`；安装包免管理员 |
 | 源码（任意平台） | `-src.tar.gz` / `-src.zip` | 解压后 `cargo build --release` |
 

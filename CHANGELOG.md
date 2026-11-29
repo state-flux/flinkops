@@ -7,8 +7,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [0.2.0] - 2026-11-29
 
 > 本版发布产物：Linux x86_64 / arm64（tar.gz + deb + AppImage）、Windows x86_64（zip + setup.exe）、
-> 多架构容器镜像、Helm chart（OCI）。**macOS 包本版未提供**——GitHub macOS runner 当时不可用
-> （一次 cancelled、一次排队 8 小时以上），而它会阻塞整个 Release 的 publish 作业。
+> 多架构容器镜像、Helm chart（OCI）。
+>
+> **macOS 包自本版起不再发布**（arm64 正式下线，Intel 一并停发）：GitHub 的 macOS runner 这个仓库
+> 拿不到，而 `publish` 作业 `needs: dist`，一条挂住的矩阵腿会把整个 Release 卡死。需要在 macOS 上
+> 验证时用 `python scripts/dist.py --target <triple>` 本地打包（说明与下载表里也不会列它）。
+
+### 升级注意（breaking）
+
+- **Helm 不再有默认口令**：未配 `auth.existingSecret`（或显式 `auth.allowInlinePassword=true`）时
+  `helm install` 会**直接失败**。这是有意的——默认凭据等于登录即接管。
+- **登录页不再预填账号**，也不再在启动横幅里打印口令；依赖"预填 admin"的自动化要显式填用户名。
+- **MCP Token 权限收紧**：`read` scope 不再能访问 `/api/tokens`、`/api/settings`、`/api/approvals`；
+  这些端点要求 `admin` scope（安全审计 critical 项的修复结果）。
+- 元数据库会执行 v4 迁移（新增 `mcp_approvals.channel`、`job_revisions`、`instance_leases`），
+  **回滚到 0.1.0 前请先备份**。
 
 ### Changed — 登录页不再预填/暗示初始账号
 

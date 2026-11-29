@@ -44,8 +44,8 @@ MATRIX = [
     ("aarch64-unknown-linux-gnu", "tar.gz", "Linux arm64 压缩包（glibc ≥ 2.34）", "tar"),
     ("aarch64-unknown-linux-gnu", "deb", "Debian / Ubuntu arm64 安装包", "deb"),
     ("aarch64-unknown-linux-gnu", "appimage", "Linux arm64 AppImage（单文件免安装）", "appimage"),
-    ("x86_64-apple-darwin", "tar.gz", "macOS Intel 压缩包", "tar"),
-    ("aarch64-apple-darwin", "tar.gz", "macOS Apple Silicon 压缩包", "tar"),
+    # macOS 不再发布（2026-11 起：GitHub macOS runner 不可用；arm64 包已正式下线）。
+    # 确实需要时：本地 `python scripts/dist.py --target <triple>` 打包后手工附到 Release。
     ("x86_64-pc-windows-msvc", "zip", "Windows x86_64 便携版", "zip"),
     ("x86_64-pc-windows-msvc", "setup", "Windows x86_64 安装包", "exe"),
     ("src", "src-tar.gz", "源码快照 tar.gz", "src"),
@@ -199,7 +199,7 @@ def render(version: str, dist_dir: Path, rows: list[dict], tag: str, repo: str, 
     add("## 安装")
     add("")
     if "tar" in kinds:
-        add("**Linux / macOS 压缩包**（解压即用，不需要安装）")
+        add("**Linux 压缩包**（解压即用，不需要安装）")
         add("")
         add("```bash")
         add(f"tar -xzf flinkops-{v}-<target>.tar.gz && cd flinkops-{v}-<target>")

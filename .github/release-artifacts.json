@@ -14,7 +14,7 @@
     "-src.zip",
     "flinkops-{version}.tgz"
   ],
-  "optional": ["x86_64-apple-darwin.tar.gz", "aarch64-apple-darwin.tar.gz"],
+  "optional": [],
   "sidecarSuffixes": [".sha256"],
   "checksumExclude": ["SHA256SUMS.txt", "RELEASE_NOTES.md"],
   "coverageSkipSuffixes": [".build-info.json"]

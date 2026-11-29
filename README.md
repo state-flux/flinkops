@@ -134,7 +134,6 @@ Tagging runs the multi-platform build on native runners; every artifact ships wi
 |---|---|---|
 | Linux x86_64 / arm64 | `flinkops-<ver>-<triple>.tar.gz` | `tar -xzf … && ./start.sh` |
 | Debian / Ubuntu | `flinkops_<ver>_amd64.deb` / `_arm64.deb` | `dpkg -i`, systemd unit |
-| macOS Intel / Apple Silicon | `flinkops-<ver>-<triple>.tar.gz` | `tar -xzf … && ./start.sh` |
 | Windows x86_64 | `.zip` (portable) / `-setup.exe` (installer) | unzip and run `flinkops.exe`; installer needs no admin |
 | Source (any platform) | `-src.tar.gz` / `-src.zip` | unpack, `cargo build --release` |
 

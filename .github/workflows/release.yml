@@ -6,7 +6,7 @@ name: release
 #
 # 产物矩阵（全部由 scripts/dist.py 打包，同一套解包布局）：
 #   Linux  x86_64 / arm64   .tar.gz + .deb + .AppImage（均附 .sha256）
-#   macOS  x86_64 / arm64   .tar.gz
+#   macOS  （自 0.2.0 起**不再发布**：runner 不可用；需要时本地 dist.py 打包后手工附加）
 #   Windows x86_64          .zip（便携）+ setup.exe（NSIS 安装包），均附 .sha256
 #   源码   任意平台          src.tar.gz + src.zip（git ls-files 清单）
 #   附带 SHA256SUMS.txt、build-info.json、RELEASE_NOTES.md
@@ -97,18 +97,11 @@ jobs:
             target: aarch64-unknown-linux-gnu
             arch: aarch64
             formats: tar.gz,deb,appimage
-          # ⚠ macOS runner 目前拿不到（v0.2.0 的两次尝试：一次 cancelled、一次排队 8h 以上），
-          # 而 publish 作业要 needs: dist —— 一条挂住的 macOS 会把整个 Release 卡死。
-          # 因此本版先只发 linux(x64/arm64) + windows；需要 macOS 包时单独 workflow_dispatch，
-          # 或等 runner 额度恢复后把下面两行加回 include 并删掉 dist.soft 的 continue-on-error 依赖。
-          # - runner: macos-13
-          #   target: x86_64-apple-darwin
-          #   formats: tar.gz
-          #   soft: true
-          # - runner: macos-14
-          #   target: aarch64-apple-darwin
-          #   formats: tar.gz
-          #   soft: true
+          # macOS 自 0.2.0 起**不再发布**（arm64 正式下线，Intel 一并停发）：
+          #   - GitHub 的 macOS runner 这台仓库拿不到（v0.2.0 试过两次：一次 cancelled、
+          #     一次排队 8h+），而 publish 作业 needs: dist —— 一条挂住的腿能卡死整个 Release；
+          #   - 确实需要 macOS 产物时：在 mac 上 `python scripts/dist.py --target <triple>` 打包后
+          #     手工附到 Release（Release 说明里的下载表也不会列它）。
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             formats: zip,setup
@@ -320,7 +313,7 @@ jobs:
 
       # 产物清单 / 覆盖度 / 权威校验和：逻辑都在脚本里（可本地跑、报错带文件名）。
       # 清单单一事实来源：.github/release-artifacts.json（改矩阵只改那里）。
-      # macOS runner 目前不可用 → 它的两条按 optional 处理；恢复后加 --require-macos。
+      # macOS 自 0.2.0 起不再发布 → optional 清单为空；如需恢复严格模式加 --require-macos
       - name: assemble + verify artifacts
         run: |
           set -euo pipefail
