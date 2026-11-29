@@ -123,7 +123,16 @@ fn map_err(kind: &str, e: kube::Error) -> Error {
         kube::Error::Api(ae) if ae.code == 404 => {
             Error::NotFound(format!("{kind} not found ({})", ae.message))
         }
-        kube::Error::Api(ae) if ae.code == 403 => Error::Forbidden(ae.message.clone()),
+        // 403 有两种来源：RBAC 拒绝（真的是"没权限"）与 **validating webhook 拒绝**（校验失败）。
+        // 后者 kube-apiserver 也用 403 + reason Forbidden 返回，直接透成 forbidden 会让用户
+        // 以为"我没权限"，实测提交作业时就是这样（TaskManager replicas must be larger than 0）。
+        kube::Error::Api(ae) if ae.code == 403 => {
+            if ae.message.contains("admission webhook") && ae.message.contains("denied") {
+                Error::BadRequest(format!("集群准入校验拒绝：{}", ae.message))
+            } else {
+                Error::Forbidden(ae.message.clone())
+            }
+        }
         kube::Error::Api(ae) if ae.code == 409 => Error::Conflict(ae.message.clone()),
         // 422 = 校验失败（名字不合法、字段非法）：是调用方的问题，不是上游故障
         kube::Error::Api(ae) if ae.code == 422 => Error::BadRequest(ae.message.clone()),

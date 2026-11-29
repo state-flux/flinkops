@@ -433,6 +433,14 @@ pub fn build(state: Arc<AppState>) -> Router {
                     .unwrap_or("")
                     .to_string();
                 let is_html = ctype.starts_with("text/html");
+                // JSON 必须显式声明 charset：不写时 curl / PowerShell 会按 latin-1 解码，
+                // 中文变成 å·²æ‰¹å‡†…（浏览器通常猜 UTF-8，所以只有脚本用户踩到）。
+                if ctype == "application/json" {
+                    resp.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json; charset=utf-8"),
+                    );
+                }
                 if is_html {
                     resp.headers_mut().insert(
                         header::CACHE_CONTROL,
