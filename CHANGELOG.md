@@ -6,6 +6,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [0.2.0] - 2026-11-29
 
+> 本版发布产物：Linux x86_64 / arm64（tar.gz + deb + AppImage）、Windows x86_64（zip + setup.exe）、
+> 多架构容器镜像、Helm chart（OCI）。**macOS 包本版未提供**——GitHub macOS runner 当时不可用
+> （一次 cancelled、一次排队 8 小时以上），而它会阻塞整个 Release 的 publish 作业。
+
 ### Changed — 登录页不再预填/暗示初始账号
 
 - 登录页的用户名输入框**不再预填 `admin`**（`ref("admin")` → `ref("")`），
