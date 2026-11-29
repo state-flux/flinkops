@@ -446,3 +446,49 @@ pub async fn deploy_sql_gateway(
         "note": "镜像里必须有 bin/sql-gateway.sh；Pod 起来后可查 /v1/info 验证",
     })))
 }
+
+/// DELETE /api/sessions/{c}/{ns}/{n}/sql-gateway —— 回收 SQL Gateway（Deployment + Service）。
+///
+/// 之前这条路径根本没有 `DELETE`（调用方拿到 405），网关只能手工 kubectl 删。
+pub async fn delete_sql_gateway(
+    State(st): State<Arc<AppState>>,
+    u: AuthUser,
+    w: RequireWrite,
+    Path((cluster, ns, name)): Path<(String, String, String)>,
+) -> ApiResult<Json<Value>> {
+    let AuthUser { user, headers, .. } = u;
+    let _ = w;
+    crate::mcp_guard::gate(
+        &st,
+        &headers,
+        "flinkops_sql_gateway_delete",
+        &ns,
+        &name,
+        serde_json::json!({}),
+        false,
+    )
+    .await
+    .map_err(ApiError)?;
+
+    let c = st.cluster(&cluster).await?;
+    let removed = c.delete_sql_gateway(&ns, &name).await?;
+
+    st.audit(
+        &user,
+        "session.sql-gateway.delete",
+        &name,
+        &cluster,
+        &ns,
+        "ok",
+        Some(removed.join(",")),
+        None,
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "removed": removed,
+        "note": if removed.is_empty() {
+            "没有找到由 flinkops 托管的 SQL Gateway（可能是手工部署的，未带 flinkops.io/managed-by 标签）"
+        } else { "" },
+    })))
+}

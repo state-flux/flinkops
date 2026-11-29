@@ -14,17 +14,17 @@ anyhow = "1.0.105"
 axum = { version = "0.8.9", features = ["ws"] }
 bytes = "1.12.2"
 chrono = "0.4.45"
-flinkops-core = { version = "0.2.0", path = "../flinkops-core" }
-flinkops-flink-rest = { version = "0.2.0", path = "../flinkops-flink-rest" }
-flinkops-k8s = { version = "0.2.0", path = "../flinkops-k8s" }
-flinkops-store = { version = "0.2.0", path = "../flinkops-store" }
-flinkops-types = { version = "0.2.0", path = "../flinkops-types" }
+flinkops-core = { version = "0.2.1", path = "../flinkops-core" }
+flinkops-flink-rest = { version = "0.2.1", path = "../flinkops-flink-rest" }
+flinkops-k8s = { version = "0.2.1", path = "../flinkops-k8s" }
+flinkops-store = { version = "0.2.1", path = "../flinkops-store" }
+flinkops-types = { version = "0.2.1", path = "../flinkops-types" }
 futures = "0.3.34"
 hmac = "0.12.1"
 http = "1.5.0"
 mime_guess = "2.0.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "http2", "charset", "rustls-no-provider"] }
-flinkops-tls = { version = "0.2.0", path = "../flinkops-tls" }
+flinkops-tls = { version = "0.2.1", path = "../flinkops-tls" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_yaml = "0.9.34"

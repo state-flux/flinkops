@@ -150,7 +150,7 @@ pub fn build(state: Arc<AppState>) -> Router {
         .route("/api/sessions", get(sessions::list).post(sessions::create))
         .route(
             "/api/sessions/{cluster}/{ns}/{name}/sql-gateway",
-            post(sessions::deploy_sql_gateway),
+            post(sessions::deploy_sql_gateway).delete(sessions::delete_sql_gateway),
         )
         // ---- FlinkSessionJob（作业提交到 session cluster 的官方方式）
         .route(

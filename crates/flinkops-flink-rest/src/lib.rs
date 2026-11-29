@@ -984,6 +984,12 @@ impl SqlGateway {
                 continue;
             }
             if !status.is_success() {
+                // 翻页到末尾 / 结果尚未物化时，1.16 的 gateway 也抛 500。
+                // 已经有列元数据就说明这条语句本身是成功的，按"没有更多行"收工，
+                // 不要把一次成功的查询变成 502。
+                if !columns.is_empty() {
+                    break;
+                }
                 return Err(Error::Upstream {
                     target: "sql-gateway".into(),
                     message: format!(
@@ -1018,7 +1024,10 @@ impl SqlGateway {
                     uri = if next.starts_with("http") {
                         next.to_string()
                     } else {
-                        format!("{}{}?rowFormat=JSON", self.base, next)
+                        // **不要在这里再拼 `?rowFormat=JSON`**：那是 1.17+ 的参数，
+                        // 1.16 收到会 500。单语句的数据就在第 2 页，拼了就必挂
+                        //（多语句因为数据在第 1 页，反而看不出问题 —— 实测踩到）。
+                        format!("{}{}", self.base, next)
                     };
                 }
                 _ => break,

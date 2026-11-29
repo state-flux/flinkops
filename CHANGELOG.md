@@ -4,6 +4,50 @@ All notable changes to FlinkOps are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-11-29
+
+> 本版是 **0.2.0 的修复版**：把浏览器实测发现的 7 个 UI/后端 bug、准入错误码、JSON 字符集、
+> 以及 **SQL Gateway 全链路**（会话绑定集群 / Flink 1.16 取结果 / 网关回收接口）修完。
+
+### Fixed — 浏览器实测（四个真实作业逐页逐按钮）
+
+- **Flink UI 反代 iframe 全白**：安全响应头 `x-frame-options: DENY` 也作用到 `/proxy/*`，
+  而控制台正是用 iframe 嵌它。现在 `/proxy/*` 放宽到 `SAMEORIGIN`，其它响应仍 `DENY`。
+- **漂移检测假阳性**：operator 的 `lastReconciledSpec` 是 `{resource_metadata, spec}` 外壳，
+  直接与 spec 比会把每个字段判成"新增"。现在先拆壳、再滤掉 `null`/缺失成对噪音与
+  `apiVersion`/`kind`/`job.initialSavepointPath` 记账字段；响应新增 `basis`/`reconciledKind`/
+  `reconciledKeys` 诊断字段。
+- **`ui.open` 审计刷屏**：代理把 Flink UI 每次 AJAX 轮询都记一条（实测 200 条里 133 条）。
+  现在只记入口 HTML 文档（1 次打开 = 1 条）。
+- **`uptime` 显示成 `213444.2K`**：新增 `lib/metrics.ts` 按量纲格式化（时长/字节/计数）。
+- **设置→关于 版本写死 `v0.1.0`**：改为读 `/api/version`。
+- **登录后侧边栏仍显示"未登录"**：`["me"]` 查询失败结果被缓存，登录成功改为 `invalidateQueries`。
+- **顶部吞吐 KPI 在非 metrics 页签永远"— / — 已降级"**：查询不再按页签禁用（非 metrics 页签 15s）。
+- **详情未加载时头部按钮显示"启动"**（运行中的作业可被误点）：加载中禁用。
+- **审计页两个"导出 CSV"**，其中一个还忽略筛选：只保留带服务端筛选的那个。
+
+### Fixed — API 语义
+
+- **准入 webhook 拒绝返回 400**（原 403 会让人以为"没权限"）；真实 RBAC 403 仍保持 403。
+- **JSON 响应补 `charset=utf-8`**：脚本客户端不再把中文解成 `å·²æ‰¹å‡†…`。
+
+### Added — SQL Gateway
+
+- **会话绑定目标集群**：`open_session` 之前只发 `{"properties":{}}`，网关在自己本地上下文跑，
+  `fetchResults` 必然 500。现在带 `execution.target=remote` + `rest.address=<session>-rest` + `rest.port=8081`。
+- **兼容 Flink 1.16 的取结果**：去掉 `?rowFormat=JSON`（1.17+ 才有，1.16 收到直接 500），
+  翻页也不再拼它；翻页遇 5xx 且有列元数据时按"没有更多行"收工。
+- **`DELETE /api/sessions/{c}/{ns}/{n}/sql-gateway`**：回收网关的 Deployment + Service
+  （原来该路径没有 DELETE，只能手工 kubectl；且只删带 `flinkops.io/managed-by=flinkops` 的对象）。
+
+### Verified
+
+- 四个生产作业真实执行 Savepoint → 重启 → 挂起 → 启动，最终全部 RUNNING；
+  `ant-xhs-etl` 在挂起状态下打 savepoint / 重启被 **409 正确拦下**。
+- `/submit` 真实创建 → 列表可见 → 删除需审批（`409 approval_required`）→ 批准 → 删除成功。
+- SQL：`SELECT 1 AS a; SELECT CURRENT_TIMESTAMP AS ts;` 返回 `rowCount=1`、两条语句各 1 行。
+- `cargo test --workspace` 258 通过；`clippy -D warnings` 与 `fmt` 干净。
+
 ## [0.2.0] - 2026-11-29
 
 > 本版发布产物：Linux x86_64 / arm64（tar.gz + deb + AppImage）、Windows x86_64（zip + setup.exe）、

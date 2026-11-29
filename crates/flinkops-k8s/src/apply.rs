@@ -192,3 +192,57 @@ ls -1 /opt/flink/bin 2>/dev/null | head -40; echo '[flinkops] sleeping'; sleep 3
         Ok(())
     }
 }
+
+/// 删掉 [`apply_sql_gateway`] 建出来的 Deployment + Service。
+///
+/// 为什么必须有：网关是个独立进程，删会话集群时它不会跟着走；
+/// 之前没有删除接口（`DELETE` 返回 405），只能手工 kubectl 收拾。
+/// 只删带 `flinkops.io/managed-by=flinkops` 标签的对象，避免误删别人的同名网关。
+impl Cluster {
+    pub async fn delete_sql_gateway(&self, ns: &str, cluster_name: &str) -> Result<Vec<String>> {
+        use k8s_openapi::api::apps::v1::Deployment;
+        use k8s_openapi::api::core::v1::Service;
+
+        self.ensure_writable()?;
+        let gw = format!("{cluster_name}-sql-gateway");
+        let mut done = Vec::new();
+
+        let svc_api: kube::Api<Service> = kube::Api::namespaced(self.client.clone(), ns);
+        let dep_api: kube::Api<Deployment> = kube::Api::namespaced(self.client.clone(), ns);
+
+        // Service 先删（不然 Endpoints 还挂着）
+        if let Ok(svc) = svc_api.get(&gw).await {
+            let managed = svc
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("flinkops.io/managed-by"))
+                .map(|v| v == "flinkops")
+                .unwrap_or(false);
+            if managed {
+                svc_api
+                    .delete(&gw, &Default::default())
+                    .await
+                    .map_err(|e| map_err("sql-gateway/service", e))?;
+                done.push(gw.clone());
+            }
+        }
+        if let Ok(dep) = dep_api.get(&gw).await {
+            let managed = dep
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("flinkops.io/managed-by"))
+                .map(|v| v == "flinkops")
+                .unwrap_or(false);
+            if managed {
+                let _ = dep_api
+                    .delete(&gw, &Default::default())
+                    .await
+                    .map_err(|e| map_err("sql-gateway/deployment", e));
+                done.push(format!("{gw}(deployment)"));
+            }
+        }
+        Ok(done)
+    }
+}
