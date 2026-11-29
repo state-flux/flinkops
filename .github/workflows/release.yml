@@ -333,32 +333,28 @@ jobs:
           echo "tag=$TAG version=$VERSION prerelease=$PRERELEASE repo=$GH_REPO"
           gh --version | head -1
 
+          # **先删后建**：release 是绑定在 tag 上的对象，而发版过程中 tag 可能被重指
+          # （v0.2.0 就因此留下一个"孤儿 release"：网页还在、/releases/tags/<tag> 404、
+          #  资产 0，且 upload 全部失败）。每次重建是幂等的，几十秒代价换确定性。
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "== release 已存在，改为更新 =="
-            # 1) 先更新说明/标题（**这一步失败就是失败**：说明是发布的主体内容）
-            # 不传 --latest：GitHub 自动把"最新的非预发布"标为 Latest，
-            # 而 --latest 在个别 gh 版本上不被 edit 子命令接受（v0.2.0 曾卡在这里）。
-            if [ "$PRERELEASE" = "true" ]; then
-              gh release edit "$TAG" --title "FlinkOps $VERSION" \
-                --notes-file dist/RELEASE_NOTES.md --prerelease
-            else
-              gh release edit "$TAG" --title "FlinkOps $VERSION" \
-                --notes-file dist/RELEASE_NOTES.md
-            fi
-            # 2) 再补资产：单个文件上传失败不该回滚说明（资产可能已在位/被 CDN 锁）
-            for f in dist/*; do
-              base="$(basename "$f")"
-              if gh release upload "$TAG" "$f" --clobber; then
-                echo "ok: $base"
-              else
-                echo "::warning::上传失败（可能已在位）：$base"
-              fi
-            done
-          else
-            echo "== release 不存在，创建 =="
-            args=(--title "FlinkOps $VERSION" --notes-file dist/RELEASE_NOTES.md --verify-tag)
-            [ "$PRERELEASE" = "true" ] && args+=(--prerelease)
-            gh release create "$TAG" dist/* "${args[@]}"
+            echo "== 已存在，先删除再重建（避免孤儿 release）=="
+            gh release delete "$TAG" --yes || echo "::warning::删除旧 release 失败，继续尝试创建"
+          fi
+
+          args=(--title "FlinkOps $VERSION" --notes-file dist/RELEASE_NOTES.md --verify-tag)
+          if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); else args+=(--latest); fi
+          echo "== 创建 release（$(ls dist | wc -l) 个文件）=="
+          gh release create "$TAG" dist/* "${args[@]}"
+
+          # 上传结果必须可核对：数量少于文件数就失败（上次孤儿状态下 uploads 全失败
+          # 却被降级成 warning，导致"流水线绿、Release 空"）
+          want=$(ls dist | wc -l)
+          got=$(gh release view "$TAG" --json assets --jq '.assets|length')
+          echo "assets: want=$want got=$got"
+          if [ "$got" -lt "$want" ]; then
+            echo "::error::资产数量不足（期望 $want，实际 $got）"
+            gh release view "$TAG" --json assets --jq '.assets[].name' || true
+            exit 1
           fi
 
           gh release view "$TAG" --json url,assets \
