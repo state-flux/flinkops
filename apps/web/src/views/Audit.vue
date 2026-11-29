@@ -36,11 +36,6 @@ const q = useQuery({
   refetchInterval: 20_000,
 });
 
-function exportCsv() {
-  window.open(audit.csvUrl(serverFilter.value), "_blank");
-  notify(t("audit.csvStarted"), "ok");
-}
-
 const ACTION_LABEL: Record<string, string> = {
   "auth.login": t("audit.act.login"),
   "auth.logout": t("audit.act.logout"),
@@ -168,9 +163,7 @@ const pageActions = computed(() => [
 
 <template>
   <PageHead :title="t('page.audit')" :sub="t('audit.sub', { n: filtered.length, tz: tzLabel() })">
-    <template #actions
-      ><PageActions :items="[{ label: t('audit.exportCsv'), run: exportCsv }, ...pageActions]"
-    /></template>
+    <template #actions><PageActions :items="pageActions" /></template>
   </PageHead>
 
   <!-- 筛选 -->
