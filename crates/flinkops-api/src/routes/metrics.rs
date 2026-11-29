@@ -55,19 +55,31 @@ const ALLOWED_PREFIXES: &[&str] = &[
 /// 允许 `{__name__=~"flink_.*"}`（仍是 Flink 指标），
 /// 拒绝 `{__name__=~".+"}`、`{__name__=~"flink_|mysql_.+"}`（`|` 一步跨到别的业务）——
 /// 这是此前 guard 最容易被绕过的地方。
+///
+/// **注意 `by (__name__)`**：那里 `__name__` 是分组标签，不是匹配器。
+/// 早期实现只要见到 `__name__` 就要求后面跟引号，把平台自己的看板查询
+/// （`count by (__name__) ({__name__=~"flink_.+"})`）判成了非法 —— 线上 400 就是这么来的。
+/// 现在按"后面跟不跟比较运算符"来区分：跟 `=`/`!=`/`=~`/`!~` 才是匹配器。
 fn name_matcher_allowed(query: &str) -> bool {
     let lower = query.to_ascii_lowercase();
     let mut rest = lower.as_str();
-    let mut seen = 0usize;
     while let Some(pos) = rest.find("__name__") {
-        seen += 1;
         let after = &rest[pos + "__name__".len()..];
-        // 跳过空白与 = / =~ / !=
         let after = after.trim_start();
-        let after = after
-            .trim_start_matches('=')
-            .trim_start_matches('~')
-            .trim_start();
+
+        // 不是匹配器（分组标签 / 列表分隔 / 末尾）→ 跳过，不当作选择器处理
+        if !(after.starts_with('=') || after.starts_with('!') || after.starts_with('~')) {
+            rest = after;
+            continue;
+        }
+
+        // **反向匹配一律拒绝**：`__name__!~"flink_.*"` 的语义是"除 flink_ 之外的全部指标"，
+        // 白名单检查对它毫无意义（字面量是白名单恰恰说明它选中的是白名单之外的东西）。
+        if after.starts_with('!') {
+            return false;
+        }
+
+        let after = after.trim_start_matches(['=', '!', '~']).trim_start();
         let Some(q) = after.chars().next() else {
             return false;
         };
@@ -103,8 +115,10 @@ fn name_matcher_allowed(query: &str) -> bool {
         }
         rest = &body[end..];
     }
-    seen > 0
+    // 没有出现 any 匹配器也算通过（例如只有 `by (__name__)` 分组）
+    true
 }
+
 fn guard_query(query: &str) -> Result<()> {
     // ---- 先堵两个"整条表达式"级别的绕过（security-audit 项）：
     // 1) `{__name__=~".+"}` / `{__name__="mysql_x"}`：花括号开头可以选任意指标，
@@ -113,7 +127,7 @@ fn guard_query(query: &str) -> Result<()> {
     let lower = query.to_ascii_lowercase();
     if lower.contains("__name__") && !name_matcher_allowed(query) {
         return Err(Error::BadRequest(
-            "PromQL 的 __name__ 匹配器只允许指向白名单指标（如 flink_.*），不能用 | 拼别的指标"
+            "PromQL 的 __name__ 匹配器只允许指向白名单指标名（flink_ / kube_ / node_ 等），且不能用 | 拼接"
                 .into(),
         ));
     }
@@ -331,5 +345,32 @@ mod tests {
         assert!(guard_query(r#"mysql_global_status_connections"#).is_err());
         assert!(guard_query(r#"sum(rate(nginx_http_requests_total[5m]))"#).is_err());
         assert!(guard_query(r#"sum by (job_id) (mysql_x)"#).is_err());
+    }
+
+    /// 回归：平台自己的看板查询必须通过。
+    /// `count by (__name__) (...)` 里的 `__name__` 是**分组标签**，不是指标名匹配器；
+    /// 早期实现见到 `__name__` 就要求后面跟引号 → 线上直接 400。
+    #[test]
+    fn allows_platform_dashboard_queries() {
+        for q in [
+            r#"count by (__name__) ({__name__=~"flink_.+"})"#,
+            r#"count({__name__=~"flink_.+"}) > 0"#,
+            r#"sum by (__name__) ({__name__=~"kube_.*"})"#,
+        ] {
+            assert!(guard_query(q).is_ok(), "应允许：{q}");
+        }
+    }
+
+    /// 但"用 __name__ 去捞别的业务指标"必须继续被拒（含带空格与 !~ 的写法）。
+    #[test]
+    fn still_rejects_cross_namespace_name_matchers() {
+        for q in [
+            r#"{__name__=~"mysql_.*"}"#,
+            r#"sum({__name__ =~ "mysql_.*"})"#,
+            r#"count by (__name__) ({__name__!~"flink_.*"})"#,
+            r#"count({__name__=~"flink_.+|mysql_.+"})"#,
+        ] {
+            assert!(guard_query(q).is_err(), "应拒绝：{q}");
+        }
     }
 }
