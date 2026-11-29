@@ -422,8 +422,10 @@ pub fn build(state: Arc<AppState>) -> Router {
         //   而页面上"删除作业/回滚"是一键动作 → 点击劫持直接绕过了 CSRF 双提交；
         // - /api/* 的 JSON 含作业 YAML、日志、审计，必须 no-store，避免共用机器上
         //   后退键/磁盘缓存把 A 的数据交给 B。
-        .layer(axum::middleware::map_response(
-            |mut resp: axum::response::Response| async move {
+        .layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                let is_proxy = req.uri().path().starts_with("/proxy/");
+                let mut resp = next.run(req).await;
                 let ctype = resp
                     .headers()
                     .get(header::CONTENT_TYPE)
@@ -446,17 +448,35 @@ pub fn build(state: Arc<AppState>) -> Router {
                         .insert(header::VARY, HeaderValue::from_static("Cookie"));
                 }
                 let h = resp.headers_mut();
-                // 点击劫持：直接禁止被嵌入
-                h.insert(
-                    header::HeaderName::from_static("x-frame-options"),
-                    HeaderValue::from_static("DENY"),
-                );
-                h.insert(
-                    header::HeaderName::from_static("content-security-policy"),
-                    HeaderValue::from_static(
-                        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
-                    ),
-                );
+                // 点击劫持：默认禁止被任何页面嵌入。
+                //
+                // **但 Flink UI 反代必须能嵌进我们自己的页面**：控制台用
+                // `<iframe src="/proxy/<c>/<ns>/<n>/?r=…">` 展示原生 Flink UI，
+                // 一刀切 DENY 会让 iframe 直接空白（实测踩过）。
+                // 所以代理路径放宽到 SAMEORIGIN —— 仍然挡住第三方站点嵌我们的页面。
+                if is_proxy {
+                    h.insert(
+                        header::HeaderName::from_static("x-frame-options"),
+                        HeaderValue::from_static("SAMEORIGIN"),
+                    );
+                    h.insert(
+                        header::HeaderName::from_static("content-security-policy"),
+                        HeaderValue::from_static(
+                            "frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'",
+                        ),
+                    );
+                } else {
+                    h.insert(
+                        header::HeaderName::from_static("x-frame-options"),
+                        HeaderValue::from_static("DENY"),
+                    );
+                    h.insert(
+                        header::HeaderName::from_static("content-security-policy"),
+                        HeaderValue::from_static(
+                            "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
+                        ),
+                    );
+                }
                 h.insert(
                     header::HeaderName::from_static("x-content-type-options"),
                     HeaderValue::from_static("nosniff"),

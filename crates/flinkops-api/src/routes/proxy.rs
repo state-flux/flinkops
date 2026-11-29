@@ -311,17 +311,25 @@ async fn proxy_inner(
                 .map(str::to_string);
             let bytes: Bytes = resp.bytes().await.unwrap_or_default();
 
-            st.audit(
-                &user,
-                "ui.open",
-                &name,
-                &cluster,
-                &ns,
-                "ok",
-                Some(status.to_string()),
-                None,
-            );
-
+            // **只审计"打开 UI"这一件事**：代理会把 Flink UI 的**每一次 AJAX 轮询**
+            // （/jobs/overview、/taskmanagers…）也转发过来。以前每个请求都写一条 ui.open，
+            // 实测打开一个 UI 页 3 秒内就灌进 4+ 条审计（200 条里 133 条是 ui.open），
+            // 真正的操作记录被冲掉。只在"入口文档"（路径为空/`/` 且返回 HTML）时记一次。
+            // 判据只留"返回的是 HTML 文档"：Flink UI 的轮询都是 JSON，
+            // 而入口页是 text/html —— 这样既不会漏记"打开 UI"，也不会被轮询刷屏。
+            let is_entry_doc = method == axum::http::Method::GET && ctype.starts_with("text/html");
+            if is_entry_doc {
+                st.audit(
+                    &user,
+                    "ui.open",
+                    &name,
+                    &cluster,
+                    &ns,
+                    "ok",
+                    Some(status.to_string()),
+                    None,
+                );
+            }
             let mut builder = Response::builder().status(status.as_u16());
             builder = builder.header(header::CONTENT_TYPE, ctype);
             if let Some(loc) = location {

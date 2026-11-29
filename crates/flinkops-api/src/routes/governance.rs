@@ -163,9 +163,31 @@ pub async fn get_drift(
     let spec = obj.get("spec").cloned().unwrap_or(Value::Null);
     let reconciled = obj.pointer("/status/reconciliationStatus/lastReconciledSpec");
     let report: Option<DriftReport> = drift::compare(&spec, reconciled);
+    // 诊断信息：operator 到底写了什么形状的 lastReconciledSpec。
+    // 没有它，"漂移页说无法判定"就只能靠猜（实测踩过：老 operator 写的结构完全不同）。
+    let (reconciled_kind, reconciled_keys): (&str, Vec<String>) = match reconciled {
+        None => ("missing", vec![]),
+        Some(Value::Null) => ("null", vec![]),
+        Some(Value::String(s)) => {
+            let keys = serde_json::from_str::<Value>(s)
+                .ok()
+                .and_then(|v| v.as_object().map(|m| m.keys().take(12).cloned().collect()))
+                .unwrap_or_default();
+            ("string", keys)
+        }
+        Some(Value::Object(m)) => ("object", m.keys().take(12).cloned().collect()),
+        Some(_) => ("other", vec![]),
+    };
     Ok(Json(json!({
         "job": format!("{cluster}/{ns}/{name}"),
         "drifted": report.as_ref().map(|r| r.drifted),
+        "basis": match (&report, reconciled) {
+            (Some(_), _) => "ok",
+            (None, None) | (None, Some(Value::Null)) => "missing",
+            (None, _) => "shapeMismatch",
+        },
+        "reconciledKind": reconciled_kind,
+        "reconciledKeys": reconciled_keys,
         "fields": report.as_ref().map(|r| r.fields.clone()).unwrap_or_default(),
         "currentDigest": report.as_ref().map(|r| r.current_digest.clone()),
         "reconciledDigest": report.as_ref().map(|r| r.reconciled_digest.clone()),

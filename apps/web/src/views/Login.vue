@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { useQuery } from "@tanstack/vue-query";
+import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { auth } from "../api/client";
 import { t } from "../lib/i18n";
 
@@ -18,6 +18,7 @@ const error = ref("");
 const busy = ref(false);
 
 // 免登录接口，用来在登录页展示环境信息
+const queryClient = useQueryClient();
 const ver = useQuery({
   queryKey: ["version"],
   queryFn: async () => {
@@ -38,6 +39,9 @@ async function submit() {
   error.value = "";
   try {
     await auth.login(username.value, password.value, totp.value);
+    // 登录成功要**立即刷新 me**：`["me"]` 是 retry:false 的查询，
+    // 未登录时它会失败一次并被缓存，导致登录后侧边栏还显示"未登录"（实测复现）。
+    await queryClient.invalidateQueries({ queryKey: ["me"] });
     const redirect = typeof route.query.redirect === "string" ? route.query.redirect : "/";
     await router.replace(redirect);
   } catch (e) {

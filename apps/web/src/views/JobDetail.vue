@@ -19,6 +19,7 @@ import { download, notify } from "../lib/notify";
 import { useWritable } from "../lib/session";
 import { useRouter } from "vue-router";
 import { fmtLocal, utcOf } from "../lib/time";
+import { fmtMetric } from "../lib/metrics";
 import { t } from "../lib/i18n";
 
 const p = defineProps<{ cluster: string; ns: string; name: string }>();
@@ -57,9 +58,11 @@ const detail = useQuery({
 const metrics = useQuery({
   queryKey: ["metrics", p.cluster, p.ns, p.name],
   // 吞吐要两次采样之差：首次无基线，5s 轮询一次才有 per-second
-  refetchInterval: 5_000,
   queryFn: () => jobs.liveMetrics(p.cluster, p.ns, p.name),
-  enabled: computed(() => tab.value === "metrics"),
+  // 顶部 KPI 的"吞吐"也读这个查询：以前只在 metrics 页签启用，导致切到别的页签时
+  // KPI 一直显示"— / — 已降级"（实测：日志页签明明 REST 正常）。所以整页都取，
+  // 只是非 metrics 页签放慢到 15s，避免把 JobManager 打满。
+  refetchInterval: computed(() => (tab.value === "metrics" ? 5_000 : 15_000)),
 });
 
 const events = useQuery({
@@ -375,7 +378,14 @@ async function doSavepoint() {
 
 const headerActions = computed(() => [
   {
-    label: s.value.state === "RUNNING" ? t("jd.act.suspend") : t("jd.act.start"),
+    // 详情还没回来时 `s.state` 是空的，以前会渲染成"启动"（运行中的作业看起来可以启动，
+    // 点下去就是误操作）。加载中就禁用，且文案不给"启动"这种会误导的肯定语气。
+    label: detail.isPending
+      ? t("jd.loading")
+      : s.value.state === "RUNNING"
+        ? t("jd.act.suspend")
+        : t("jd.act.start"),
+    disabled: detail.isPending,
     run: () => act(s.value.state === "RUNNING" ? "stop" : "start"),
   },
   { label: t("jd.act.restart"), run: () => act("restart") },
@@ -1673,7 +1683,7 @@ watch(yamlRedacted, async (redacted) => {
           class="rounded-lg border border-line-2 px-3 py-2"
         >
           <div class="truncate text-2xs text-fg-2" :title="String(k)">{{ k }}</div>
-          <div class="font-mono text-[15px]">{{ fmt(v as number) }}</div>
+          <div class="font-mono text-[15px]">{{ fmtMetric(String(k), v, ts) }}</div>
         </div>
       </div>
       <div v-if="!Object.keys(mv.values ?? {}).length" class="py-6 text-center text-xs text-fg-2">

@@ -162,9 +162,61 @@ pub fn compare(spec: &Value, last_reconciled: Option<&Value>) -> Option<DriftRep
         Value::String(_) => return None,
         other => Some(other.clone())?,
     };
+    // **拆壳**：Flink Kubernetes Operator 写的是
+    //   {"resource_metadata": {...}, "spec": {...}}
+    // 早期实现直接拿这个外壳与当前 spec 比，于是顶层键完全不相交 →
+    // 每个字段都被判成"新增"（实测 ant-* 系列作业全是 `— → 值` 的假漂移）。
+    let parsed = match parsed.as_object().and_then(|m| m.get("spec")) {
+        Some(Value::Object(inner)) => Value::Object(inner.clone()),
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(parsed),
+        _ => parsed,
+    };
     let before = normalize(&parsed);
+    // 空对象 / null 等于"operator 没写"：老版本 operator（或尚未 reconcile 的新作业）
+    // 会写 `lastReconciledSpec: {}`。按字段比会把**每一个字段**都判成"新增"，
+    // 于是 UI 上出现"存在漂移"且全是 `— → 值`（实测 ant-* 系列作业就是这样）。
+    // 这种情况必须如实返回 None（无法判定），而不是制造一堆假漂移。
+    if before.as_object().is_some_and(|m| m.is_empty()) {
+        return None;
+    }
     let after = normalize(spec);
-    let diffs: Vec<SpecDiff> = crate::diff(&before, &after);
+    let raw_diffs: Vec<SpecDiff> = crate::diff(&before, &after);
+    // 只保留**有效差异**：operator 的 lastReconciledSpec 里塞着一堆 `null` 默认值
+    // （`imagePullPolicy: null`、`ingress: null`、`logConfiguration: null` …），
+    // 它们和"当前 spec 没这个字段"配对时会被 diff 当成变更 —— 两侧都空，没有信息量。
+    // 不过滤的话，实测 4 个作业会各报 11~16 条"漂移"，全是噪音。
+    let meaningful = |v: &Option<String>| -> bool {
+        v.as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s != "null")
+    };
+    // 还要滤掉"模板骨架"与 operator 自己的记账字段：它们不代表有人改过配置。
+    //   *  `podTemplate.apiVersion` / `podTemplate.kind`（`v1` / `Pod` 样板）
+    //   *  `job.initialSavepointPath`（operator 启动后自己写的）
+    let boilerplate = |path: &str| -> bool {
+        path.ends_with(".apiVersion")
+            || path.ends_with(".kind")
+            || path == "job.initialSavepointPath"
+    };
+    let diffs: Vec<SpecDiff> = raw_diffs
+        .into_iter()
+        .filter(|d| meaningful(&d.before) || meaningful(&d.after))
+        .filter(|d| !boilerplate(&d.path))
+        .collect();
+
+    // 结构不匹配的保护：`lastReconciledSpec` 的顶层键与当前 spec **完全不相交**，
+    // 说明 operator 记录的是另一套结构（老版本 / 别的 CRD），此时逐字段比较只会
+    // 得到"每个字段都是新增"。这种情况如实返回"无法判定"，不要制造满屏假漂移。
+    let keys_of = |v: &Value| -> std::collections::BTreeSet<String> {
+        v.as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let (bk, ak) = (keys_of(&before), keys_of(&after));
+    if !bk.is_empty() && !ak.is_empty() && bk.is_disjoint(&ak) {
+        return None;
+    }
+
     Some(DriftReport {
         drifted: !diffs.is_empty(),
         fields: diffs,
@@ -189,6 +241,43 @@ mod tests {
         })
     }
 
+    /// 回归：`lastReconciledSpec` 结构与 spec 完全不同（老 operator）→ 全字段"新增"
+    /// 不该报成"存在漂移"，而应"无法判定"。
+    #[test]
+    fn mismatched_reconciled_shape_is_unknown_not_drift() {
+        let other = json!({ "someOtherShape": { "a": 1 } });
+        assert!(compare(&spec(), Some(&other)).is_none());
+    }
+    /// 回归：operator 的 `lastReconciledSpec` 带 `{resource_metadata, spec}` 外壳，
+    /// 必须先拆壳再比 —— 不拆就会把每个字段都判成"新增"（实测的假漂移）。
+    #[test]
+    fn unwraps_operator_reconciled_wrapper() {
+        let wrapped = json!({
+            "resource_metadata": { "apiVersion": "flink.apache.org/v1beta1", "firstDeployment": false },
+            "spec": spec()
+        });
+        let r = compare(&spec(), Some(&wrapped)).expect("应能判定");
+        assert!(!r.drifted, "{:?}", r.fields);
+        assert_eq!(r.fields.len(), 0);
+
+        // 外壳里真的改了 image，仍然要报漂移且给出 before/after
+        let mut changed = spec();
+        changed["image"] = json!("repo/flink:1.20.0");
+        let wrapped2 = json!({ "resource_metadata": {}, "spec": changed });
+        let r2 = compare(&spec(), Some(&wrapped2)).expect("应能判定");
+        assert!(r2.drifted);
+        assert_eq!(r2.fields[0].path, "image");
+        assert_eq!(r2.fields[0].before.as_deref(), Some("repo/flink:1.20.0"));
+        assert_eq!(r2.fields[0].after.as_deref(), Some("repo/flink:1.19.1"));
+    }
+    /// 回归：operator 写的是空的 `lastReconciledSpec: {}` → 无法判定（不是"全字段漂移"）。
+    #[test]
+    fn empty_reconciled_spec_is_unknown_not_drift() {
+        let r = compare(&spec(), Some(&json!({})));
+        assert!(r.is_none(), "{r:?}");
+        // 字符串形式也一样
+        assert!(compare(&spec(), Some(&json!("{}"))).is_none());
+    }
     #[test]
     fn same_spec_has_no_drift() {
         let r = compare(

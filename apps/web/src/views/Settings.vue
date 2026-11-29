@@ -27,6 +27,16 @@ const SECTIONS = computed(() => [
 ]);
 
 const me = useQuery({ queryKey: ["me"], queryFn: auth.me });
+// 关于页的版本号取自后端（/api/version，与登录页脚同源），不写死
+const ver = useQuery({
+  queryKey: ["version"],
+  queryFn: async () => {
+    const r = await fetch("/api/version");
+    if (!r.ok) throw new Error(`version ${r.status}`);
+    return (await r.json()) as { version: string; clusters: number };
+  },
+  retry: false,
+});
 
 // ---------------------------------------------------------------- 账号安全
 const pwdOld = ref("");
@@ -855,7 +865,10 @@ function go(key: string) {
               <div class="text-sm2 font-semibold">FlinkOps Console</div>
               <div class="font-mono text-2xs text-fg-2">
                 {{
-                  me.data?.value ? `v0.1.0 · ${me.data.value.clusters.length} cluster` : "v0.1.0"
+                  // 版本必须来自后端，不能写死：升级到 0.2.0 后 About 还显示 v0.1.0（实测）
+                  ver.data?.value
+                    ? `v${ver.data.value.version} · ${me.data?.value?.clusters.length ?? 0} cluster`
+                    : "—"
                 }}
               </div>
             </div>

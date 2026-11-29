@@ -117,7 +117,7 @@ const pageActions = computed(() => [
 
 const cmds: Record<string, string> = {
   "d-docker": `# 1) 构建（前端在镜像里构建，不需要本地 Node）
-docker build -f deploy/Dockerfile -t flinkops:0.1.0 .
+docker build -f deploy/Dockerfile -t flinkops:<版本> .
 
 # 2) 运行：挂 kubeconfig + 持久化 SQLite
 docker run -d --name flinkops -p 8080:8080 \\
@@ -125,7 +125,7 @@ docker run -d --name flinkops -p 8080:8080 \\
   -v ~/.kube/config:/etc/flinkops/kubeconfig:ro \\
   -e FLINKOPS_CLUSTERS="prod=/etc/flinkops/kubeconfig" \\
   -e FLINKOPS_ADMIN_PASSWORD='change-me' \\
-  flinkops:0.1.0`,
+  flinkops:<版本>`,
   "d-k8s": `helm install flinkops deploy/helm/flinkops -n flinkops --create-namespace \\
   --set store.type=sqlite --set store.size=1Gi \\
   --set auth.existingSecret=flinkops-auth \\
